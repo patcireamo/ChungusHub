@@ -47,12 +47,14 @@ import {
 	activePath,
 	changeImpact,
 	episodeSeqRanges,
+	memoryTimeline,
 	nextBatch,
 	pendingCount,
 	resolveCoverage,
 	EMPTY_IMPACT,
 	type ChangeImpact,
-	type Coverage
+	type Coverage,
+	type SeqSpan
 } from './branching';
 import { buildRecall } from './recall';
 import { AUTO_MAX_BATCHES, resolveConfig } from './config';
@@ -254,6 +256,15 @@ class MemoryStore {
 	 * path gets no entry: there is no span to name.
 	 */
 	episodeRanges = $derived(episodeSeqRanges(this.path, this.episodes));
+
+	/** The panel's story-so-far list: summaries in story order, a gap row where one is
+	 *  missing, and the summaries stranded behind it kept in place as paused. `aside` is
+	 *  what belongs to another branch or to the verbatim tail. See `memoryTimeline`. */
+	timeline = $derived(memoryTimeline(this.path, this.coverage, this.config.verbatimTail));
+
+	/** The span a Redo is re-reading right now, so its gap row can say so instead of reading
+	 *  as a stretch nothing is working on. Null outside a Redo. */
+	redoing = $state<{ chatId: string; span: SeqSpan; passes: number } | null>(null);
 
 	/** Archivable-but-still-live messages waiting for the next extraction pass. */
 	pending = $derived(
@@ -688,15 +699,24 @@ class MemoryStore {
 	/** Delete one summary and write it again from its turns, now. The delete happens inside
 	 *  the run, so the panel is already busy before the summary disappears from it. */
 	async resummarize(ctx: ChatCtx, episodeId: string): Promise<void> {
-		if (ctx.chatId !== this.activeChatId) return;
-		await this.run(ctx, 'building', (deps, signal) =>
-			resummarizeEpisode(deps, ctx.chatId, this.toMemory(ctx), ctx.leafId, episodeId, {
-				signal,
-				stillActive: () => this.active,
-				latest: () => this.latestTree(ctx.chatId),
-				onProgress: (p) => this.handleProgress(ctx.chatId, signal, p)
-			})
-		);
+		if (ctx.chatId !== this.activeChatId || this.busy) return;
+		const span = this.episodeRanges.get(episodeId);
+		const mine = span
+			? { chatId: ctx.chatId, span, passes: this.plannedResummarizeWork(episodeId).extractions }
+			: null;
+		this.redoing = mine;
+		try {
+			await this.run(ctx, 'building', (deps, signal) =>
+				resummarizeEpisode(deps, ctx.chatId, this.toMemory(ctx), ctx.leafId, episodeId, {
+					signal,
+					stillActive: () => this.active,
+					latest: () => this.latestTree(ctx.chatId),
+					onProgress: (p) => this.handleProgress(ctx.chatId, signal, p)
+				})
+			);
+		} finally {
+			if (this.redoing === mine) this.redoing = null;
+		}
 	}
 
 	/**

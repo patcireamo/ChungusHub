@@ -407,6 +407,71 @@ export function episodeSeqRanges(
 	return out;
 }
 
+/** A summary's span on the path being read, as `episodeSeqRanges` states it. */
+export type SeqSpan = { from: number; to: number; fromId: string };
+
+/** One row of the panel's story-so-far list: a summary, or the stretch where one is missing. */
+export type TimelineRow =
+	| { kind: 'summary'; episode: Episode; span: SeqSpan | null; paused: boolean }
+	| { kind: 'gap'; span: SeqSpan };
+
+/**
+ * The panel's story-so-far list, in story order, with holes drawn where they are.
+ *
+ * Tiling stops at the first gap, so every summary after a hole is dormant, and filed with
+ * dormant summaries it read as though it belonged to another branch. It does not. It is on
+ * this path, untouched, and applies again the moment the hole is read. So those summaries
+ * stay in their place as **paused** rows, and the hole itself is a **gap** row in front of
+ * them. A gap is only ever drawn where something paused follows it; the stretch after the
+ * last summary is the panel's Waiting band, not a hole.
+ *
+ * `aside` is what is genuinely out of reach from here: summaries of other branches, ones
+ * the verbatim tail pushed out (their span reaches past the last turn that may fold, so
+ * filling a hole would not bring them back), and the loser of an overlap no write can
+ * produce.
+ */
+export function memoryTimeline(
+	path: MemoryMessage[],
+	coverage: Coverage,
+	verbatimTail: number
+): { rows: TimelineRow[]; aside: Episode[] } {
+	const ranges = episodeSeqRanges(path, [...coverage.active, ...coverage.dormant]);
+	const rows: TimelineRow[] = coverage.active.map((episode) => ({
+		kind: 'summary',
+		episode,
+		span: ranges.get(episode.id) ?? null,
+		paused: false
+	}));
+	// The archived prefix is a run from the root, so its size is the boundary's seq.
+	const boundary = coverage.archivedIds.size;
+	const lastFoldable = path.length - effectiveTail(path, verbatimTail);
+
+	const stranded: { episode: Episode; span: SeqSpan }[] = [];
+	const aside: Episode[] = [];
+	for (const episode of coverage.dormant) {
+		const span = ranges.get(episode.id);
+		if (span && span.from > boundary && span.to <= lastFoldable) stranded.push({ episode, span });
+		else aside.push(episode);
+	}
+	stranded.sort((a, b) => a.span.from - b.span.from);
+
+	let reached = boundary;
+	for (const s of stranded) {
+		// Two dormant rows over one turn is the repaired-copy edge `resolveCoverage` keeps the
+		// longer of; listing both would draw a span twice.
+		if (s.span.from <= reached) {
+			aside.push(s.episode);
+			continue;
+		}
+		if (s.span.from > reached + 1) {
+			rows.push({ kind: 'gap', span: { from: reached + 1, to: s.span.from - 1, fromId: path[reached].id } });
+		}
+		rows.push({ kind: 'summary', episode: s.episode, span: s.span, paused: true });
+		reached = s.span.to;
+	}
+	return { rows, aside };
+}
+
 /** What editing or deleting a set of turns costs the chat's memory. See `changeImpact`. */
 export interface ChangeImpact {
 	/** Summaries in play on this path that the change destroys. */

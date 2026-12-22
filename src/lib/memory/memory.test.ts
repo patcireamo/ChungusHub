@@ -19,6 +19,7 @@ import {
 	activePath,
 	changeImpact,
 	episodeSeqRanges,
+	memoryTimeline,
 	nextBatch,
 	pendingCount,
 	resolveCoverage,
@@ -1432,5 +1433,50 @@ describe('redoing one summary', () => {
 		await expect(resummarizeEpisode(deps(db, redo.llm), 'c', msgs, 'm8', 'short')).rejects.toThrow();
 		expect(redo.calls()).toBe(0);
 		expect(db.episodes.map((e) => e.id)).toEqual(['e1', 'short']);
+	});
+});
+
+describe('the story-so-far list: a hole is drawn where it is', () => {
+	const span = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `m${from + i}`);
+	const MSGS = linear(40);
+	const shape = (rows: ReturnType<typeof memoryTimeline>['rows']) =>
+		rows.map((r) => (r.kind === 'gap' ? `gap ${r.span.from}-${r.span.to}` : `${r.paused ? 'paused' : 'live'} ${r.episode.id}`));
+
+	test('with no hole, the list is the summaries in play and nothing else', () => {
+		const eps = [ep2('a', span(0, 3), 1), ep2('b', span(4, 7), 2)];
+		const t = memoryTimeline(activePath(MSGS, 'm39'), resolveCoverage(MSGS, 'm39', eps, 4), 4);
+		expect(shape(t.rows)).toEqual(['live a', 'live b']);
+		expect(t.aside).toEqual([]);
+	});
+
+	test('the summaries after a hole stay in place, paused, behind a row for the missing turns', () => {
+		// b (#5-#8) is gone, as it is mid-Redo: c and d are dormant but on this path.
+		const eps = [ep2('a', span(0, 3), 1), ep2('c', span(8, 11), 3), ep2('d', span(12, 15), 4)];
+		const c = resolveCoverage(MSGS, 'm39', eps, 4);
+		expect(c.dormant.map((e) => e.id).sort()).toEqual(['c', 'd']);
+		const t = memoryTimeline(activePath(MSGS, 'm39'), c, 4);
+		expect(shape(t.rows)).toEqual(['live a', 'gap 5-8', 'paused c', 'paused d']);
+		const gap = t.rows[1];
+		expect(gap.kind === 'gap' && gap.span.fromId).toBe('m4');
+		expect(t.aside).toEqual([]);
+	});
+
+	test('a hole at the very start is drawn too', () => {
+		const eps = [ep2('c', span(8, 11), 3)];
+		const t = memoryTimeline(activePath(MSGS, 'm39'), resolveCoverage(MSGS, 'm39', eps, 4), 4);
+		expect(shape(t.rows)).toEqual(['gap 1-8', 'paused c']);
+	});
+
+	test('another branch and the verbatim tail stay aside: filling a hole would not bring them back', () => {
+		const forked = [...MSGS, { id: 'x1', parentId: 'm5', role: 'user' as const, content: 'fork', speaker: 'User' }];
+		const eps = [
+			ep2('a', span(0, 3), 1),
+			ep2('off', ['m4', 'm5', 'x1'], 2),
+			// Reaches into the last four turns: pushed out by the tail, not stranded.
+			ep2('tail', span(4, 37), 3)
+		];
+		const t = memoryTimeline(activePath(forked, 'm39'), resolveCoverage(forked, 'm39', eps, 4), 4);
+		expect(shape(t.rows)).toEqual(['live a']);
+		expect(t.aside.map((e) => e.id).sort()).toEqual(['off', 'tail']);
 	});
 });
