@@ -12,9 +12,9 @@
  * what each call rides. A fresh install binds every point to the one Default
  * connection; splitting them later is the user's own, explicit choice.
  *
- * The **Global Override** is one switch in front of that map: while it is on, its connection serves
- * every call in the app, a chat's own connection included. It never writes to the map, so
- * switching it off puts every point back where it was.
+ * The **Global Override** is one switch in front of that map: while it is on, its
+ * connection serves every call in the app, a chat's own connection included. It never
+ * writes to the map, so switching it off puts every point back where it was.
  *
  * This store is the client-side source of truth for the non-secret connection
  * data and the routing map, riding the settings spine (cross-device synced).
@@ -283,8 +283,9 @@ class ConnectionStore {
 	}
 
 	/** The connection serving a call: the override while it is on, otherwise a straight map
-	 *  lookup, or the connection a chat named for itself. A named connection that no longer exists is undefined here, and
-	 *  resolvePromptTarget is what turns that back into the routed one. */
+	 *  lookup, or the connection a chat named for itself. A named connection that no longer
+	 *  exists is undefined here, and resolvePromptTarget is what turns that back into the
+	 *  routed one. */
 	connectionFor(target: CallTarget): Connection | undefined {
 		const override = this.activeOverride();
 		if (override) return override;

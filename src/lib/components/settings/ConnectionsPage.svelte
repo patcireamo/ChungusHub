@@ -10,9 +10,9 @@
 	 * no warnings: a fresh install routes everything to the Default connection,
 	 * and re-pointing anything is the user's own, explicit choice.
 	 *
-	 * The Global Override row above them puts one connection in front of every call. The rows below
-	 * keep their picks and stay editable while it is on, drawn quieter because nothing is
-	 * using them.
+	 * The Global Override row above them puts one connection in front of every call. The
+	 * rows below keep their picks and stay editable while it is on, drawn quieter because
+	 * nothing is using them.
 	 *
 	 * This is the only place in the app that ROUTES a point, and it always speaks for the
 	 * app: the Engines page shows resolution read-only (architecture/engines.md), and a chat
