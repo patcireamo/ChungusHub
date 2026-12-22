@@ -14,11 +14,12 @@
 
 import { describe, expect, test } from 'bun:test';
 
-import { plannedWork, processChat, syncCoverage, type EngineDeps } from './engine';
+import { plannedResummarize, plannedWork, processChat, resummarizeEpisode, syncCoverage, type EngineDeps } from './engine';
 import {
 	activePath,
 	changeImpact,
 	episodeSeqRanges,
+	memoryTimeline,
 	nextBatch,
 	pendingCount,
 	resolveCoverage,
@@ -1175,9 +1176,9 @@ describe('naming and pricing a change before it happens', () => {
 	test('a summary names the turns it was written from, in the transcript\'s own numbering', () => {
 		expect(COV.active.length).toBe(3);
 		const ranges = episodeSeqRanges(PATH, EPS);
-		expect(ranges.get('e1')).toEqual({ from: 1, to: 3 });
-		expect(ranges.get('e2')).toEqual({ from: 4, to: 11 });
-		expect(ranges.get('e3')).toEqual({ from: 12, to: 21 });
+		expect(ranges.get('e1')).toEqual({ from: 1, to: 3, fromId: 'm0' });
+		expect(ranges.get('e2')).toEqual({ from: 4, to: 11, fromId: 'm3' });
+		expect(ranges.get('e3')).toEqual({ from: 12, to: 21, fromId: 'm11' });
 	});
 
 	test('a summary with a turn off this path has no range to state', () => {
@@ -1194,7 +1195,14 @@ describe('naming and pricing a change before it happens', () => {
 
 	test('a merged summary states the whole stretch it stands for', () => {
 		const merged = ep2('mg', span(0, 10), 4, 1);
-		expect(episodeSeqRanges(PATH, [merged]).get('mg')).toEqual({ from: 1, to: 11 });
+		expect(episodeSeqRanges(PATH, [merged]).get('mg')).toEqual({ from: 1, to: 11, fromId: 'm0' });
+	});
+
+	test('the turn a span opens on is the earliest one, whatever order the coverage was stored in', () => {
+		// What the panel jumps to. A merge unions its sources' ids, and nothing promises that
+		// union comes back in story order.
+		const shuffled = ep2('sh', ['m7', 'm5', 'm6'], 4);
+		expect(episodeSeqRanges(PATH, [shuffled]).get('sh')).toEqual({ from: 6, to: 8, fromId: 'm5' });
 	});
 
 	test('a rewrite drops the one summary over it and pauses what follows', () => {
@@ -1335,5 +1343,140 @@ describe('naming and pricing a change before it happens', () => {
 				{ mode: 'edit', auto: true }
 			)
 		).toThrow('no turn span');
+	});
+});
+
+describe('redoing one summary', () => {
+	// m0-based ids: span(4, 7) is m4..m7.
+	const span = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `m${from + i}`);
+
+	test('a summary in the middle is re-read in place, and the ones after it come back untouched', async () => {
+		const db = new FakeDb();
+		setConfig(db, { batchSize: 4, verbatimTail: 2, maxPerLayer: 12 });
+		const msgs = linear(30);
+		const seed = scriptedLlm([addEp('first')], db);
+		await processChat(deps(db, seed.llm), 'c', msgs, 'm29');
+		const before = coverageOf(db, msgs, 'm29').active;
+		expect(before.length).toBe(7);
+
+		const target = before[2];
+		expect(target.sourceMessageIds).toEqual(span(8, 11));
+		const price = plannedResummarize(msgs, 'm29', db.episodes, target.id, resolveConfig(db.state.config));
+		expect(price).toEqual({ extractions: 1, promotions: 0, total: 1 });
+
+		const redo = scriptedLlm([addEp('again')], db);
+		const result = await resummarizeEpisode(deps(db, redo.llm), 'c', msgs, 'm29', target.id);
+		expect(redo.calls()).toBe(1);
+		expect(result.batchesDone + result.promotionsDone).toBe(price.total);
+
+		const after = coverageOf(db, msgs, 'm29').active;
+		expect(after.length).toBe(7);
+		expect(after[2].id).not.toBe(target.id);
+		expect(after[2].sourceMessageIds).toEqual(span(8, 11));
+		expect(after[2].content).toBe('ep again');
+		// Every other summary is the same row it was before: nothing else was rewritten.
+		for (const i of [0, 1, 3, 4, 5, 6]) expect(after[i].id).toBe(before[i].id);
+		assertNothingHidden(db, msgs, 'm29');
+	});
+
+	test('a merged summary is re-read in passes, compacts back up, and stops at its own span', async () => {
+		const db = new FakeDb();
+		setConfig(db, { batchSize: 4, verbatimTail: 2, maxPerLayer: 3, promoteCount: 2, maxLayers: 3 });
+		const msgs = linear(30);
+		// #1-#12 merged, two raw summaries after it, then eight turns waiting (m20..m27).
+		db.episodes = [ep2('mg', span(0, 11), 10, 1), ep2('r1', span(12, 15), 11), ep2('r2', span(16, 19), 12)];
+		const config = resolveConfig(db.state.config);
+		const price = plannedResummarize(msgs, 'm29', db.episodes, 'mg', config);
+		expect(price.extractions).toBe(3);
+
+		const redo = scriptedLlm([addEp('again')], db);
+		const result = await resummarizeEpisode(deps(db, redo.llm), 'c', msgs, 'm29', 'mg');
+		expect(result.batchesDone).toBe(3);
+		expect(result.batchesDone + result.promotionsDone).toBe(price.total);
+
+		const c = coverageOf(db, msgs, 'm29');
+		// The whole of #1-#20 is in play again, and nothing past it was folded on the way.
+		expect(c.cursorMessageId).toBe('m19');
+		for (const id of span(20, 27)) expect(c.onPathCoveredIds.has(id)).toBe(false);
+		expect(c.active.some((e) => e.id === 'mg')).toBe(false);
+		expect(c.active.filter((e) => e.layer === 0).length).toBeLessThanOrEqual(3);
+		assertNothingHidden(db, msgs, 'm29');
+	});
+
+	test('a summary that is not in play here is refused, and nothing is deleted', async () => {
+		const db = new FakeDb();
+		setConfig(db, { batchSize: 4, verbatimTail: 2 });
+		const msgs = linear(30);
+		// m0..m3 uncovered, so this one sits past a hole: dormant.
+		db.episodes = [ep2('after-hole', span(4, 7), 10)];
+		expect(coverageOf(db, msgs, 'm29').dormant.map((e) => e.id)).toEqual(['after-hole']);
+		expect(plannedResummarize(msgs, 'm29', db.episodes, 'after-hole', resolveConfig(db.state.config)).total).toBe(0);
+
+		const redo = scriptedLlm([addEp('again')], db);
+		await expect(resummarizeEpisode(deps(db, redo.llm), 'c', msgs, 'm29', 'after-hole')).rejects.toThrow();
+		expect(redo.calls()).toBe(0);
+		expect(db.episodes.map((e) => e.id)).toEqual(['after-hole']);
+	});
+
+	test('a summary whose turns could not be re-read yet is refused rather than deleted', async () => {
+		// The last summary in play is a short one, nothing dormant follows it, and the turns
+		// waiting after it cannot pad its span out to a batch. Deleting it would write nothing
+		// back, so the step must not start.
+		const db = new FakeDb();
+		setConfig(db, { batchSize: 4, verbatimTail: 2 });
+		const msgs = linear(9);
+		db.episodes = [ep2('e1', span(0, 3), 10), ep2('short', span(4, 5), 11)];
+		expect(coverageOf(db, msgs, 'm8').active.map((e) => e.id)).toEqual(['e1', 'short']);
+		expect(plannedResummarize(msgs, 'm8', db.episodes, 'short', resolveConfig(db.state.config)).total).toBe(0);
+
+		const redo = scriptedLlm([addEp('again')], db);
+		await expect(resummarizeEpisode(deps(db, redo.llm), 'c', msgs, 'm8', 'short')).rejects.toThrow();
+		expect(redo.calls()).toBe(0);
+		expect(db.episodes.map((e) => e.id)).toEqual(['e1', 'short']);
+	});
+});
+
+describe('the story-so-far list: a hole is drawn where it is', () => {
+	const span = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `m${from + i}`);
+	const MSGS = linear(40);
+	const shape = (rows: ReturnType<typeof memoryTimeline>['rows']) =>
+		rows.map((r) => (r.kind === 'gap' ? `gap ${r.span.from}-${r.span.to}` : `${r.paused ? 'paused' : 'live'} ${r.episode.id}`));
+
+	test('with no hole, the list is the summaries in play and nothing else', () => {
+		const eps = [ep2('a', span(0, 3), 1), ep2('b', span(4, 7), 2)];
+		const t = memoryTimeline(activePath(MSGS, 'm39'), resolveCoverage(MSGS, 'm39', eps, 4), 4);
+		expect(shape(t.rows)).toEqual(['live a', 'live b']);
+		expect(t.aside).toEqual([]);
+	});
+
+	test('the summaries after a hole stay in place, paused, behind a row for the missing turns', () => {
+		// b (#5-#8) is gone, as it is mid-Redo: c and d are dormant but on this path.
+		const eps = [ep2('a', span(0, 3), 1), ep2('c', span(8, 11), 3), ep2('d', span(12, 15), 4)];
+		const c = resolveCoverage(MSGS, 'm39', eps, 4);
+		expect(c.dormant.map((e) => e.id).sort()).toEqual(['c', 'd']);
+		const t = memoryTimeline(activePath(MSGS, 'm39'), c, 4);
+		expect(shape(t.rows)).toEqual(['live a', 'gap 5-8', 'paused c', 'paused d']);
+		const gap = t.rows[1];
+		expect(gap.kind === 'gap' && gap.span.fromId).toBe('m4');
+		expect(t.aside).toEqual([]);
+	});
+
+	test('a hole at the very start is drawn too', () => {
+		const eps = [ep2('c', span(8, 11), 3)];
+		const t = memoryTimeline(activePath(MSGS, 'm39'), resolveCoverage(MSGS, 'm39', eps, 4), 4);
+		expect(shape(t.rows)).toEqual(['gap 1-8', 'paused c']);
+	});
+
+	test('another branch and the verbatim tail stay aside: filling a hole would not bring them back', () => {
+		const forked = [...MSGS, { id: 'x1', parentId: 'm5', role: 'user' as const, content: 'fork', speaker: 'User' }];
+		const eps = [
+			ep2('a', span(0, 3), 1),
+			ep2('off', ['m4', 'm5', 'x1'], 2),
+			// Reaches into the last four turns: pushed out by the tail, not stranded.
+			ep2('tail', span(4, 37), 3)
+		];
+		const t = memoryTimeline(activePath(forked, 'm39'), resolveCoverage(forked, 'm39', eps, 4), 4);
+		expect(shape(t.rows)).toEqual(['live a']);
+		expect(t.aside.map((e) => e.id).sort()).toEqual(['off', 'tail']);
 	});
 });

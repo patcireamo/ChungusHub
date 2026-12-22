@@ -582,6 +582,95 @@ export function plannedWork(
 	return { extractions, promotions, total: extractions + promotions };
 }
 
+/**
+ * Extraction passes needed to re-read one active summary's turns, or 0 when it cannot be
+ * re-read right now.
+ *
+ * Deleting the summary opens a hole in the tiling chain at its start. When anything on the
+ * path sits after it, the summaries there go dormant and set the fold ceiling at their first
+ * turn, so the window is exactly the hole and a short batch closes it: one pass per
+ * `batchSize`, rounded up. When nothing does (the last summary in play, with no dormant one
+ * behind it), the window runs on into the waiting turns instead, and a hole those turns cannot
+ * pad out to a full batch would simply sit there: the summary gone and nothing written in its
+ * place. That case answers 0, and the step refuses it.
+ */
+function resummarizePasses(
+	path: MemoryMessage[],
+	episodes: Episode[],
+	target: Episode,
+	config: MemoryConfig
+): number {
+	const rest = resolveCoverage(path, path.at(-1)?.id ?? null, episodes.filter((e) => e.id !== target.id), config.verbatimTail);
+	// The boundary lands on the turn before the hole, so a batch, when there is one, starts
+	// at the summary's first turn.
+	if (!nextBatch(path, rest.cursorMessageId, config.batchSize, config.verbatimTail, rest.foldCeilingIndex)) return 0;
+	return Math.ceil(target.sourceMessageIds.length / config.batchSize);
+}
+
+/**
+ * What re-reading one summary will cost, priced the way `plannedWork` prices a build:
+ * the passes over its turns, plus every merge the layer caps then owe. Zero across the board
+ * when the summary is not in play on this path or cannot be re-read yet (`resummarizePasses`).
+ */
+export function plannedResummarize(
+	allMessages: MemoryMessage[],
+	leafId: string | null,
+	episodes: Episode[],
+	episodeId: string,
+	config: MemoryConfig
+): { extractions: number; promotions: number; total: number } {
+	const none = { extractions: 0, promotions: 0, total: 0 };
+	const path = activePath(allMessages, leafId);
+	const coverage = resolveCoverage(allMessages, leafId, episodes, config.verbatimTail);
+	const target = coverage.active.find((e) => e.id === episodeId);
+	if (!target) return none;
+	const extractions = resummarizePasses(path, episodes, target, config);
+	if (extractions === 0) return none;
+	const promotions = plannedPromotions(
+		coverage.active.filter((e) => e.id !== episodeId),
+		config,
+		extractions
+	);
+	return { extractions, promotions, total: extractions + promotions };
+}
+
+/**
+ * Write one summary again from the turns it covers: delete it, then re-read the hole.
+ *
+ * Nothing about the hole is special. It is the same hole a deleted turn leaves, and the
+ * fold window was already built to close one (`nextBatch`'s short batch), after which the
+ * summaries stranded behind it apply again untouched. What is particular here is the batch
+ * cap, sized to the hole: a run asked to redo one summary must not go on to fold the waiting
+ * backlog after it as well. Promotion still runs to the layer caps, so re-reading a merged
+ * summary lands as fresh layer-0 episodes that compact back up the ladder in the same run.
+ *
+ * Refuses (throws, before deleting anything) a summary that is not in play on this path, and
+ * one whose turns could not be re-read yet, since the delete would then be pure loss.
+ */
+export async function resummarizeEpisode(
+	deps: EngineDeps,
+	chatId: string,
+	allMessages: MemoryMessage[],
+	leafId: string | null,
+	episodeId: string,
+	opts: ProcessOptions = {}
+): Promise<ProcessResult> {
+	const state = await deps.db.getState(chatId);
+	if (!state || !state.enabled) {
+		return { reaped: 0, batchesDone: 0, promotionsDone: 0, cursorMessageId: null, capped: false };
+	}
+	const config = resolveConfig(state.config);
+	const episodes = await deps.db.listEpisodes(chatId);
+	const coverage = resolveCoverage(allMessages, leafId, episodes, config.verbatimTail);
+	const target = coverage.active.find((e) => e.id === episodeId);
+	if (!target) throw new Error('That summary is not in play on this branch');
+	const passes = resummarizePasses(activePath(allMessages, leafId), episodes, target, config);
+	if (passes === 0) throw new Error('Not enough turns after that summary to re-read it yet');
+	assertTemplates(deps.templates.extract, deps.templates.promote);
+	await deps.db.reapEpisodes(chatId, [episodeId]);
+	return processChat(deps, chatId, allMessages, leafId, { ...opts, maxBatches: passes });
+}
+
 /** Full rebuild: wipe stored memory and reprocess from root. */
 export async function rebuildChat(
 	deps: EngineDeps,
