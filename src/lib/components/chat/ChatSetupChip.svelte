@@ -145,7 +145,7 @@
 			? connectionStore.connectionFor({ connection: liveConnection }) ?? appConnection
 			: appConnection
 	);
-	/** The app-wide override, which outranks this chat's own pick while it is on. */
+	/** The Global Override, which outranks this chat's own pick while it is on. */
 	let connectionOverride = $derived(connectionStore.activeOverride());
 
 	// ===== Character version =====
@@ -278,7 +278,7 @@
 						? "The connection this chat named is gone. It is sending on the app's."
 						: null,
 				overruled: connectionOverride
-					? `The override in Settings → Connections is on, so every chat sends on “${connectionOverride.name}”. A pick here applies once it is off.`
+					? `Global Override is on in Settings → Connections, so every chat sends on “${connectionOverride.name}”. A pick here applies once it is off.`
 					: null,
 				options: connectionStore.list().map((c) => ({ id: c.id, name: c.name })),
 				picked: only(liveConnection),

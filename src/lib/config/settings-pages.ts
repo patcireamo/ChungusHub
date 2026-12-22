@@ -106,7 +106,7 @@ export interface SettingsGroup {
 function connectionsSummary(): string {
 	const id = llmService.getPrimaryModel();
 	const model = id ? (id.split('/').pop() ?? id) : 'No model';
-	if (connectionStore.activeOverride()) return `${model} · Override on`;
+	if (connectionStore.activeOverride()) return `${model} · Global Override on`;
 	const count = connectionStore.list().length;
 	return count > 1 ? `${model} · ${count} connections` : model;
 }

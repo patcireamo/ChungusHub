@@ -353,7 +353,7 @@ function projectConnection(c: Record<string, unknown>): Record<string, unknown> 
 
 export const readConnectionState: Capability = {
 	name: 'read_connection_state',
-	summary: 'READ-ONLY view of the generation setup: which connection (provider + model + sampling settings) serves each routing point (primary story generation, the assistant itself, and every engine). When an `override` comes back, that one connection serves every point and the assignments are not in use. THE grounding for diagnosis asks like "why are replies repetitive / short": see the actual temperature and penalties before advising, then point the user at Settings → Connections to change them (navigate). On an "openai-compatible" connection a `samplingParams` list comes with it: those are the ONLY sampling knobs that endpoint is sending, so a `generation` value outside that list is stored but inert. Say so instead of blaming it. API keys are never part of this.',
+	summary: 'READ-ONLY view of the generation setup: which connection (provider + model + sampling settings) serves each routing point (primary story generation, the assistant itself, and every engine). When an `override` comes back, the user has Global Override on: that one connection serves every point and the assignments are not in use. THE grounding for diagnosis asks like "why are replies repetitive / short": see the actual temperature and penalties before advising, then point the user at Settings → Connections to change them (navigate). On an "openai-compatible" connection a `samplingParams` list comes with it: those are the ONLY sampling knobs that endpoint is sending, so a `generation` value outside that list is stored but inert. Say so instead of blaming it. API keys are never part of this.',
 	risk: 'read',
 	params: [],
 	run() {
@@ -401,7 +401,7 @@ export const readConnectionState: Capability = {
 								connection: overriding.name,
 								provider: overriding.provider,
 								model: overriding.model,
-								note: 'ON: this connection serves every call right now. The assignments are stored but not in use until the user switches the override off.'
+								note: 'ON: this connection serves every call right now. The assignments are stored but not in use until the user switches Global Override off.'
 							}
 						}
 					: {}),

@@ -12,7 +12,7 @@
  * what each call rides. A fresh install binds every point to the one Default
  * connection; splitting them later is the user's own, explicit choice.
  *
- * The **override** is one switch in front of that map: while it is on, its connection serves
+ * The **Global Override** is one switch in front of that map: while it is on, its connection serves
  * every call in the app, a chat's own connection included. It never writes to the map, so
  * switching it off puts every point back where it was.
  *

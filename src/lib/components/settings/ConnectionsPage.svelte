@@ -10,7 +10,7 @@
 	 * no warnings: a fresh install routes everything to the Default connection,
 	 * and re-pointing anything is the user's own, explicit choice.
 	 *
-	 * The Override row above them puts one connection in front of every call. The rows below
+	 * The Global Override row above them puts one connection in front of every call. The rows below
 	 * keep their picks and stay editable while it is on, drawn quieter because nothing is
 	 * using them.
 	 *
@@ -177,14 +177,14 @@
 
 			<div class="route-row is-key">
 				<Icon name="pin" class="w-4 h-4 route-icon" strokeWidth={1.75} />
-				<span class="route-label">Override</span>
+				<span class="route-label">Global Override</span>
 				<InfoTip
-					text="While this is on, the connection picked here serves every model call, including chats that set their own connection. Your routing below is kept and applies again when you switch it off."
+					text="Your routing below and each chat's own connection are kept, and apply again when you switch this off."
 				/>
 				<Select
 					variant="compact"
 					class="pill-select"
-					aria-label="Override connection"
+					aria-label="Global Override connection"
 					value={connectionStore.override.connectionId ?? ''}
 					onchange={(e) => connectionStore.setOverrideConnection((e.currentTarget as HTMLSelectElement).value)}
 				>
@@ -197,17 +197,20 @@
 				</Select>
 				<Toggle
 					size="sm"
-					label="Override all routing"
+					label="Global Override"
 					checked={!!override}
 					disabled={!connectionStore.override.connectionId}
 					onchange={(on) => connectionStore.setOverrideActive(on)}
 				/>
 			</div>
-			{#if override}
-				<p class="override-note" role="status">
-					Everything is running on “{override.name}”. The routing below is not in use.
-				</p>
-			{/if}
+			<p class="override-note" class:is-on={!!override} role="status">
+				{#if override}
+					Every model call is going to “{override.name}”, including chats that set their own
+					connection. The routing below is not in use.
+				{:else}
+					Switch on to send every model call to one connection, including chats that set their own.
+				{/if}
+			</p>
 			<div class="routes-divider is-apart"></div>
 
 			<div class="routes" class:is-standby={!!override}>
@@ -245,7 +248,7 @@
 								{#if points.length || override?.id === c.id}
 									<div class="conn-points">
 										{#if override?.id === c.id}
-											<span class="point-chip">Override</span>
+											<span class="point-chip">Global Override</span>
 										{/if}
 										{#if points.length === ASSIGNMENT_IDS.length}
 											<span class="point-chip" class:is-standby={!!override}>Everything</span>
@@ -332,6 +335,10 @@
 		font-size: 0.74rem;
 		line-height: 1.45;
 		color: var(--color-text-muted);
+	}
+
+	.override-note.is-on {
+		color: var(--color-text-primary);
 	}
 
 	.routes-divider {
