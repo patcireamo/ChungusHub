@@ -373,18 +373,22 @@ export function overlappingEpisodeIds(episodes: Episode[], messageIds: Iterable<
  * engine writes but not for an import, a hand-edited row or a repaired copy (`resolveCoverage`
  * exists partly to catch those). A range over a hole reads as coverage the episode does not
  * have, so such a row gets no entry either rather than a span four turns wider than its truth.
+ *
+ * `fromId` is the turn at `from`, so a span can be followed back to the transcript without a
+ * second walk of the path.
  */
 export function episodeSeqRanges(
 	path: MemoryMessage[],
 	episodes: Episode[]
-): Map<string, { from: number; to: number }> {
+): Map<string, { from: number; to: number; fromId: string }> {
 	const index = new Map(path.map((m, i) => [m.id, i + 1] as const));
-	const out = new Map<string, { from: number; to: number }>();
+	const out = new Map<string, { from: number; to: number; fromId: string }>();
 	for (const ep of episodes) {
 		const ids = ep.sourceMessageIds ?? [];
 		if (!ids.length) continue;
 		let from = Infinity;
 		let to = -1;
+		let fromId = '';
 		let complete = true;
 		for (const id of ids) {
 			const seq = index.get(id);
@@ -392,10 +396,13 @@ export function episodeSeqRanges(
 				complete = false;
 				break;
 			}
-			if (seq < from) from = seq;
+			if (seq < from) {
+				from = seq;
+				fromId = id;
+			}
 			if (seq > to) to = seq;
 		}
-		if (complete && to - from + 1 === ids.length) out.set(ep.id, { from, to });
+		if (complete && to - from + 1 === ids.length) out.set(ep.id, { from, to, fromId });
 	}
 	return out;
 }

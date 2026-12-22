@@ -34,9 +34,11 @@ import { createMemoryDb } from './db-adapter';
 import {
 	assertTemplates,
 	plannedPromotions,
+	plannedResummarize,
 	plannedWork,
 	processChat,
 	rebuildChat,
+	resummarizeEpisode,
 	syncCoverage,
 	type EngineDeps,
 	type ProcessProgress
@@ -413,6 +415,15 @@ class MemoryStore {
 		return plannedWork(mem, ctx.leafId, EMPTY_COVERAGE, this.config);
 	}
 
+	/** Model calls re-reading one summary will cost: the passes over its own turns and the
+	 *  merges that follow, never the waiting backlog, which that run leaves alone. All zero
+	 *  when the summary cannot be re-read right now, which is what disables its button. */
+	plannedResummarizeWork(episodeId: string): { extractions: number; promotions: number; total: number } {
+		const ctx = this.ctx;
+		if (!ctx) return { extractions: 0, promotions: 0, total: 0 };
+		return plannedResummarize(this.toMemory(ctx), ctx.leafId, this.episodes, episodeId, this.config);
+	}
+
 	private async deps(ctx: ChatCtx): Promise<EngineDeps> {
 		const macroCtx = this.macroContext(ctx);
 		return {
@@ -666,6 +677,20 @@ class MemoryStore {
 		if (ctx.chatId !== this.activeChatId) return;
 		await this.run(ctx, 'rebuilding', (deps, signal) =>
 			rebuildChat(deps, ctx.chatId, this.toMemory(ctx), ctx.leafId, {
+				signal,
+				stillActive: () => this.active,
+				latest: () => this.latestTree(ctx.chatId),
+				onProgress: (p) => this.handleProgress(ctx.chatId, signal, p)
+			})
+		);
+	}
+
+	/** Delete one summary and write it again from its turns, now. The delete happens inside
+	 *  the run, so the panel is already busy before the summary disappears from it. */
+	async resummarize(ctx: ChatCtx, episodeId: string): Promise<void> {
+		if (ctx.chatId !== this.activeChatId) return;
+		await this.run(ctx, 'building', (deps, signal) =>
+			resummarizeEpisode(deps, ctx.chatId, this.toMemory(ctx), ctx.leafId, episodeId, {
 				signal,
 				stillActive: () => this.active,
 				latest: () => this.latestTree(ctx.chatId),

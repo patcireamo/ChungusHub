@@ -1,11 +1,13 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import EmptyState from '$lib/components/ui/EmptyState.svelte';
 	import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
 	import { holdMsForBlast } from '$lib/components/ui/HoldToConfirmButton.svelte';
 	import Toggle from '$lib/components/ui/Toggle.svelte';
 	import { chatStore } from '$lib/stores/chat.svelte';
+	import { messageStore } from '$lib/stores/messages.svelte';
+	import { uiStore } from '$lib/stores/ui.svelte';
 	import { toastStore } from '$lib/stores/toast.svelte';
 	import { memoryStore, type ChatCtx } from '$lib/memory/store.svelte';
 	import { featurePromptsStore } from '$lib/stores/featurePrompts.svelte';
@@ -74,11 +76,10 @@
 	});
 
 	// Oldest first: the episode list is the story in order, and reading it top-down should
-	// read the story forward. Higher layers carry the timestamp of the span they replaced
-	// (server memApplyPromotion), so one chronological sort places every layer correctly.
-	let timeline = $derived(
-		[...episodes].sort((a, b) => a.createdAt - b.createdAt).map((e, i) => ({ ...e, n: i + 1 }))
-	);
+	// read the story forward. That order is the coverage chain's own, never write time: a
+	// summary written again (a re-read hole, the Redo below) is the NEWEST row covering some
+	// of the OLDEST turns, and a sort by `createdAt` filed it at the bottom of the list.
+	let timeline = $derived(episodes.map((e, i) => ({ ...e, n: i + 1 })));
 	let merged = $derived(episodes.filter((e) => e.layer > 0).length);
 	/** "2 raw · 1 merged · 1 merged ×2", the ladder's shape. It rides the footer's tooltip
 	 *  rather than the line itself: depth matters when tuning the layer sliders and to nobody
@@ -207,8 +208,9 @@
 
 	// ===== Episode editing =====
 	// Episodes are the whole store, so a single bad summary has to be fixable in place.
-	// There is deliberately no delete: removing an episode would uncover its messages
-	// while the cursor stayed past them, which is the one gap the engine must never have.
+	// There is still no bare delete. The boundary is derived by tiling from the root, so a
+	// summary removed from the middle would send every turn after it word-for-word until
+	// something re-read the gap. Redo below is that delete with the re-read attached.
 	let editingId = $state<string | null>(null);
 	let editingText = $state('');
 	function startEdit(e: { id: string; content: string }) {
@@ -219,6 +221,43 @@
 		if (!editingText.trim()) return; // empty is not a save: stay in edit mode
 		if (chat && editingId) await memoryStore.editEpisode(chat.id, editingId, editingText);
 		editingId = null;
+	}
+
+	// ===== Following a summary back to its turns =====
+	// The span is the transcript's own #N, so it can take the reader there. The panel covers
+	// the chat column, so it closes first, the same as the story map's jump. A summary in
+	// play is on the path being read by construction, so this never switches branches.
+	async function showTurn(messageId: string) {
+		uiStore.closeOverlay();
+		if (uiStore.activeOverlay) return; // a navigation guard kept the panel open
+		await tick();
+		await messageStore.revealMessage(messageId);
+	}
+
+	// ===== Redo one summary =====
+	// Delete it and re-read its turns now, in one run. Only the LAST summary in play can be
+	// out of reach: any other leaves a hole with a summary after it, and that hole is always
+	// foldable, so the one price worth deriving up front is that last one's.
+	let lastId = $derived(episodes.at(-1)?.id ?? null);
+	let lastRedoable = $derived(lastId ? memoryStore.plannedResummarizeWork(lastId).total > 0 : false);
+	let redoTarget = $state<{ id: string; label: string } | null>(null);
+	let redoConfirmOpen = $state(false);
+
+	function askRedo(e: { id: string }) {
+		const span = ranges.get(e.id);
+		quoted = memoryStore.plannedResummarizeWork(e.id);
+		if (quoted.total === 0) return;
+		redoTarget = { id: e.id, label: span ? `turns #${span.from} to #${span.to}` : 'its turns' };
+		if (quoted.total >= CONFIRM_ABOVE) redoConfirmOpen = true;
+		else void redo();
+	}
+
+	async function redo() {
+		redoConfirmOpen = false;
+		const c = ctx();
+		const target = redoTarget;
+		redoTarget = null;
+		if (c && target) await memoryStore.resummarize(c, target.id);
 	}
 
 	// ===== Settings =====
@@ -482,7 +521,14 @@
 									{#if e.layer > 0}<Icon name="archive" class="w-3 h-3" />{/if}
 									{e.n}
 								</span>
-								{#if span}<span class="memory-episode-span">#{span.from} to #{span.to}</span>{/if}
+								{#if span}
+									<button
+										type="button"
+										class="memory-episode-span"
+										onclick={() => showTurn(span.fromId)}
+										title={`Show turn #${span.from} in the chat`}
+									>#{span.from} to #{span.to}</button>
+								{/if}
 							</span>
 							{#if editingId === e.id}
 								<div class="memory-episode-editor">
@@ -494,7 +540,19 @@
 								</div>
 							{:else}
 								<span class="memory-episode-text">{e.content}</span>
-								<button type="button" class="memory-icon-btn" onclick={() => startEdit(e)} aria-label="Edit this summary"><Icon name="pencil" class="w-3.5 h-3.5" /></button>
+								<span class="memory-episode-tools">
+									<button type="button" class="memory-icon-btn" onclick={() => startEdit(e)} aria-label="Edit this summary" title="Edit this summary"><Icon name="pencil" class="w-3.5 h-3.5" /></button>
+									<button
+										type="button"
+										class="memory-icon-btn"
+										onclick={() => askRedo(e)}
+										disabled={busy || (e.id === lastId && !lastRedoable)}
+										aria-label="Summarize these turns again"
+										title={e.id === lastId && !lastRedoable
+											? `Not enough turns after this one to read it again yet. It needs ${config.batchSize} in a row.`
+											: 'Summarize these turns again'}
+									><Icon name="refresh" class="w-3.5 h-3.5" /></button>
+								</span>
 							{/if}
 						</div>
 					{/each}
@@ -566,6 +624,18 @@
 	confirmLabel="Summarize"
 	onConfirm={confirmSummarise}
 	onCancel={() => (summariseConfirmOpen = false)}
+/>
+
+<ConfirmDialog
+	open={redoConfirmOpen}
+	title="Summarize these turns again"
+	message={`Replace this summary with a new one read from ${redoTarget?.label ?? 'its turns'}? This costs about ${priceOf(quoted)}, roughly ${quoted.total} model calls. Until it finishes, the turns after it are sent word-for-word.`}
+	confirmLabel="Summarize again"
+	onConfirm={redo}
+	onCancel={() => {
+		redoConfirmOpen = false;
+		redoTarget = null;
+	}}
 />
 
 <ConfirmDialog
@@ -948,10 +1018,28 @@
 	/* The turn span sits under the ordinal rather than beside the prose: it is metadata,
 	   and the prose column must stay one uninterrupted block of story. */
 	.memory-episode-span {
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font: inherit;
 		font-weight: 600;
 		font-variant-numeric: tabular-nums;
 		color: var(--color-text-muted);
 		white-space: nowrap;
+		cursor: pointer;
+	}
+	/* It reads as metadata until pointed at, then as the link it is. */
+	.memory-episode-span:hover,
+	.memory-episode-span:focus-visible {
+		color: var(--color-accent);
+		text-decoration: underline;
+	}
+	/* Edit above Redo: a narrow column, so the prose keeps the row's full width. */
+	.memory-episode-tools {
+		display: inline-flex;
+		flex-direction: column;
+		flex-shrink: 0;
+		gap: 0.15rem;
 	}
 	.memory-episode-text { flex: 1; font-family: var(--font-prose); font-size: 0.84rem; line-height: 1.5; color: var(--color-text-primary); }
 	.memory-episode-editor { flex: 1; display: flex; flex-direction: column; gap: 0.35rem; }
@@ -984,7 +1072,9 @@
 	}
 	.memory-episode:hover .memory-icon-btn { opacity: 1; }
 	.memory-icon-btn:focus-visible { opacity: 1; }
-	.memory-icon-btn:hover { color: var(--color-text-primary); background: var(--color-bg-tertiary); }
+	.memory-icon-btn:hover:not(:disabled) { color: var(--color-text-primary); background: var(--color-bg-tertiary); }
+	.memory-icon-btn:disabled { cursor: default; color: var(--color-text-muted); }
+	.memory-episode:hover .memory-icon-btn:disabled { opacity: 0.4; }
 	/* Touch has no hover, so the edit affordance would be unreachable. */
 	@media (hover: none) {
 		.memory-icon-btn { opacity: 1; }
