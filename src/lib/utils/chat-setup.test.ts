@@ -117,6 +117,7 @@ const OWN = connection('own', 'anthropic/own-model', 200_000);
 beforeEach(() => {
 	connectionStore.connections = [APP, OWN];
 	connectionStore.assignments = { primary: APP.id, assistant: APP.id };
+	connectionStore.override = { connectionId: null, active: false };
 });
 
 describe('chatConnectionId', () => {
@@ -170,6 +171,43 @@ describe('resolvePromptTarget', () => {
 	test('only the story can be claimed: an engine target ignores the chat', () => {
 		const resolved = resolvePromptTarget(chat(OWN.id), { engine: 'opening-scene' });
 		expect(resolved.target).toEqual({ engine: 'opening-scene' });
+	});
+});
+
+describe('the connection override', () => {
+	const LOCAL = connection('local', 'llama/local-model', 8_000);
+
+	beforeEach(() => {
+		connectionStore.connections = [APP, OWN, LOCAL];
+	});
+
+	test('while on it serves every target, a chat with its own connection included', () => {
+		connectionStore.override = { connectionId: LOCAL.id, active: true };
+		for (const target of ['primary', 'assistant', { engine: 'memory' }, { connection: OWN.id }] as const) {
+			expect(connectionStore.connectionFor(target)?.id).toBe(LOCAL.id);
+		}
+	});
+
+	test('the prompt is assembled in the override terms, budget and model together', () => {
+		const own = resolvePromptTarget(chat(OWN.id));
+		connectionStore.override = { connectionId: LOCAL.id, active: true };
+		const overridden = resolvePromptTarget(chat(OWN.id));
+		expect(overridden.model).toBe(LOCAL.model);
+		expect(overridden.postProcessing.placeholder).toBe(LOCAL.promptPlaceholder);
+		expect(overridden.contextBudget).toBeLessThan(own.contextBudget);
+	});
+
+	test('picked but off, it changes nothing', () => {
+		connectionStore.override = { connectionId: LOCAL.id, active: false };
+		expect(connectionStore.connectionFor('primary')?.id).toBe(APP.id);
+		expect(resolvePromptTarget(chat(OWN.id)).model).toBe(OWN.model);
+	});
+
+	test('it never touches the routing map or the chat claim', () => {
+		const before = { ...connectionStore.assignments };
+		connectionStore.override = { connectionId: LOCAL.id, active: true };
+		expect(connectionStore.assignments).toEqual(before);
+		expect(chatConnectionId(chat(OWN.id))).toBe(OWN.id);
 	});
 });
 

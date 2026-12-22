@@ -367,7 +367,8 @@ export const DEFAULT_GENERATION_SETTINGS: GenerationSettings = {
  * (`primary` = the story, `assistant` = the Chungus Assistant, plus each calling
  * engine by id) is assigned its own concrete connection in
  * `connectionStore.assignments`. There are no roles and no defaults-following: what
- * the Connections page shows is what the app routes each point to.
+ * the Connections page shows is what the app routes each point to. While that page's
+ * override is on, its connection serves every target here, a named one included.
  *
  * `{ connection }` is the one target that names a connection outright instead of a
  * point in that map: a chat that has claimed its own connection sends on it, and

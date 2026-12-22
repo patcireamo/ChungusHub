@@ -353,7 +353,7 @@ function projectConnection(c: Record<string, unknown>): Record<string, unknown> 
 
 export const readConnectionState: Capability = {
 	name: 'read_connection_state',
-	summary: 'READ-ONLY view of the generation setup: which connection (provider + model + sampling settings) serves each routing point (primary story generation, the assistant itself, and every engine). THE grounding for diagnosis asks like "why are replies repetitive / short": see the actual temperature and penalties before advising, then point the user at Settings → Connections to change them (navigate). On an "openai-compatible" connection a `samplingParams` list comes with it: those are the ONLY sampling knobs that endpoint is sending, so a `generation` value outside that list is stored but inert. Say so instead of blaming it. API keys are never part of this.',
+	summary: 'READ-ONLY view of the generation setup: which connection (provider + model + sampling settings) serves each routing point (primary story generation, the assistant itself, and every engine). When an `override` comes back, that one connection serves every point and the assignments are not in use. THE grounding for diagnosis asks like "why are replies repetitive / short": see the actual temperature and penalties before advising, then point the user at Settings → Connections to change them (navigate). On an "openai-compatible" connection a `samplingParams` list comes with it: those are the ONLY sampling knobs that endpoint is sending, so a `generation` value outside that list is stored but inert. Say so instead of blaming it. API keys are never part of this.',
 	risk: 'read',
 	params: [],
 	run() {
@@ -366,10 +366,13 @@ export const readConnectionState: Capability = {
 		}
 		let parsedConns: unknown;
 		let parsedAssignments: unknown;
+		let parsedOverride: unknown;
 		try {
 			parsedConns = JSON.parse(rawConns);
 			const rawAssignments = serverDb.getSetting('connectionAssignments');
 			parsedAssignments = rawAssignments ? JSON.parse(rawAssignments) : {};
+			const rawOverride = serverDb.getSetting('connectionOverride');
+			parsedOverride = rawOverride ? JSON.parse(rawOverride) : null;
 		} catch (e) {
 			throw new ToolError(`The stored connection settings are corrupt (${e instanceof Error ? e.message : 'invalid JSON'}). The user should check Settings → Connections.`);
 		}
@@ -384,11 +387,24 @@ export const readConnectionState: Capability = {
 					: { missingConnectionId: connId };
 			}
 		}
+		// Mirrors the client's activeOverride(): on, and naming a connection that still exists.
+		const { connectionId, active } = (parsedOverride ?? {}) as { connectionId?: unknown; active?: unknown };
+		const overriding = active === true ? connections.find((c) => c.id === connectionId) : undefined;
 		return ok(
 			{ type: 'read_connection_state', label: `Read the connection setup: ${connections.length} connection${connections.length === 1 ? '' : 's'}` },
 			{
 				connections,
 				assignments,
+				...(overriding
+					? {
+							override: {
+								connection: overriding.name,
+								provider: overriding.provider,
+								model: overriding.model,
+								note: 'ON: this connection serves every call right now. The assignments are stored but not in use until the user switches the override off.'
+							}
+						}
+					: {}),
 				note: 'Read-only. Changing a model, assignment, or sampling value happens on Settings → Connections. Navigate the user there.'
 			}
 		);

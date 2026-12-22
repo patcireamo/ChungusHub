@@ -580,6 +580,28 @@ describe('a claim outlives the thing it names', () => {
 		expect(resolvePromptTarget(asChat(chatId)).model).toBe('anthropic/own-model');
 	});
 
+	test('the override round-trips through settings, and deleting its connection clears it', async () => {
+		connectionStore.setOverrideActive(true);
+		expect(connectionStore.activeOverride()).toBeUndefined();
+
+		connectionStore.setOverrideConnection(OWN_CONNECTION);
+		connectionStore.setOverrideActive(true);
+		await reloadAllSyncedSettings();
+		expect(connectionStore.connectionFor('primary')?.id).toBe(OWN_CONNECTION);
+
+		// Off keeps the pick, which is what makes switching back on one press.
+		connectionStore.setOverrideActive(false);
+		await reloadAllSyncedSettings();
+		expect(connectionStore.connectionFor('primary')?.id).toBe(APP_CONNECTION);
+		expect(connectionStore.override.connectionId).toBe(OWN_CONNECTION);
+
+		connectionStore.setOverrideActive(true);
+		connectionStore.remove(OWN_CONNECTION);
+		await reloadAllSyncedSettings();
+		expect(connectionStore.override).toEqual({ connectionId: null, active: false });
+		expect(connectionStore.connectionFor('primary')?.id).toBe(APP_CONNECTION);
+	});
+
 	test('deleting the claimed preset builds from the app one and keeps the id for its return', async () => {
 		const chatId = await claimedChat();
 

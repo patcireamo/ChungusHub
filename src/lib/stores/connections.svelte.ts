@@ -12,6 +12,10 @@
  * what each call rides. A fresh install binds every point to the one Default
  * connection; splitting them later is the user's own, explicit choice.
  *
+ * The **override** is one switch in front of that map: while it is on, its connection serves
+ * every call in the app, a chat's own connection included. It never writes to the map, so
+ * switching it off puts every point back where it was.
+ *
  * This store is the client-side source of truth for the non-secret connection
  * data and the routing map, riding the settings spine (cross-device synced).
  * `llmService` reads it to resolve who serves each call.
@@ -35,6 +39,14 @@ import {
 
 const CONNECTIONS_KEY = 'connections';
 const ASSIGNMENTS_KEY = 'connectionAssignments';
+const OVERRIDE_KEY = 'connectionOverride';
+
+/** The connection picked to stand in for all routing, and whether it is doing so. Held
+ *  apart so switching off keeps the pick, and switching back on is one press. */
+export interface ConnectionOverride {
+	connectionId: string | null;
+	active: boolean;
+}
 
 /** Every routing point, in display order: the story, the assistant, then each
  *  calling engine (registry order). Steering makes no call and is absent. */
@@ -124,10 +136,20 @@ function normalizeAssignments(
 	return out;
 }
 
+/** A pick naming a connection that is gone reads as no pick, and nothing can be on without one. */
+function normalizeOverride(
+	raw: Partial<ConnectionOverride> | null,
+	connections: Connection[]
+): ConnectionOverride {
+	const picked = connections.find((c) => c.id === raw?.connectionId);
+	return { connectionId: picked?.id ?? null, active: !!picked && raw?.active === true };
+}
+
 class ConnectionStore {
 	connections = $state<Connection[]>([]);
 	/** Routing point → connection id. Always complete after load. */
 	assignments = $state<Record<string, string>>({});
+	override = $state<ConnectionOverride>({ connectionId: null, active: false });
 	private initialized = false;
 
 	async initialize(): Promise<void> {
@@ -152,6 +174,9 @@ class ConnectionStore {
 
 		const rawAssignments = await readSetting<Partial<Record<string, string>> | null>(ASSIGNMENTS_KEY, null);
 		this.assignments = normalizeAssignments(rawAssignments, conns);
+
+		const rawOverride = await readSetting<Partial<ConnectionOverride> | null>(OVERRIDE_KEY, null);
+		this.override = normalizeOverride(rawOverride, conns);
 	}
 
 	private persist(): void {
@@ -206,8 +231,8 @@ class ConnectionStore {
 	}
 
 	/** Delete a connection (never the last one). Every point routed to it moves to
-	 *  the first remaining connection (visible in the UI right away) and its
-	 *  server-side credentials are dropped. */
+	 *  the first remaining connection (visible in the UI right away), an override
+	 *  picking it is cleared, and its server-side credentials are dropped. */
 	remove(id: string): void {
 		if (this.connections.length <= 1) return;
 		this.connections = this.connections.filter((c) => c.id !== id);
@@ -218,6 +243,7 @@ class ConnectionStore {
 		}
 		this.assignments = next;
 		this.persist();
+		if (this.override.connectionId === id) this.writeOverride({ connectionId: null, active: false });
 		void db.deleteConnectionCredentials(id);
 	}
 
@@ -233,10 +259,35 @@ class ConnectionStore {
 		this.persist();
 	}
 
-	/** The connection serving a call: a straight map lookup, or the connection a chat
-	 *  named for itself. A named connection that no longer exists is undefined here, and
+	private writeOverride(next: ConnectionOverride): void {
+		this.override = next;
+		writeSetting(OVERRIDE_KEY, next);
+	}
+
+	/** Pick the connection the override uses. Whether it is on is left alone. */
+	setOverrideConnection(connectionId: string): void {
+		if (!this.get(connectionId)) return;
+		this.writeOverride({ ...this.override, connectionId });
+	}
+
+	/** Switch the override on or off. It cannot come on with nothing picked. */
+	setOverrideActive(active: boolean): void {
+		if (active && !this.override.connectionId) return;
+		this.writeOverride({ ...this.override, active });
+	}
+
+	/** The connection standing in for all routing right now, or undefined while it is off. */
+	activeOverride(): Connection | undefined {
+		const { connectionId, active } = this.override;
+		return active && connectionId ? this.get(connectionId) : undefined;
+	}
+
+	/** The connection serving a call: the override while it is on, otherwise a straight map
+	 *  lookup, or the connection a chat named for itself. A named connection that no longer exists is undefined here, and
 	 *  resolvePromptTarget is what turns that back into the routed one. */
 	connectionFor(target: CallTarget): Connection | undefined {
+		const override = this.activeOverride();
+		if (override) return override;
 		if (typeof target === 'object' && 'connection' in target) return this.get(target.connection);
 		const point = typeof target === 'object' ? target.engine : target;
 		return this.get(this.assignments[point] ?? '');
