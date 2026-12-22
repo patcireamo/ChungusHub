@@ -10,6 +10,10 @@
 	 * no warnings: a fresh install routes everything to the Default connection,
 	 * and re-pointing anything is the user's own, explicit choice.
 	 *
+	 * The Global Override row above them puts one connection in front of every call. The
+	 * rows below keep their picks and stay editable while it is on, drawn quieter because
+	 * nothing is using them.
+	 *
 	 * This is the only place in the app that ROUTES a point, and it always speaks for the
 	 * app: the Engines page shows resolution read-only (architecture/engines.md), and a chat
 	 * that has claimed its own connection is announced here and changes nothing.
@@ -17,6 +21,7 @@
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import InfoTip from '$lib/components/ui/InfoTip.svelte';
 	import Select from '$lib/components/ui/Select.svelte';
+	import Toggle from '$lib/components/ui/Toggle.svelte';
 	import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
 	import ConnectionEditor from './ConnectionEditor.svelte';
 	import { tick } from 'svelte';
@@ -31,6 +36,7 @@
 	import { ENGINES } from '$lib/engines/registry';
 
 	const connections = $derived(connectionStore.connections);
+	const override = $derived(connectionStore.activeOverride());
 	const editorId = $derived(uiStore.settingsConnectionId);
 	const COLLAPSED_LIMIT = 4;
 	let expanded = $state(false);
@@ -112,7 +118,9 @@
 	// The open chat sends somewhere else, so every Primary row below is the app's answer and
 	// not this story's. Said once at the top rather than pinned to that row: the sentence has
 	// to name the connection the chat actually rides, which the row has no way to show.
+	// Silent under the override, which outranks the chat's connection as well.
 	let storyConnection = $derived.by(() => {
+		if (override) return null;
 		const claimed = chatConnectionId(chatStore.activeChat);
 		if (claimed === null || claimed === connectionStore.assignmentFor('primary')) return null;
 		return connectionStore.get(claimed) ?? null;
@@ -167,7 +175,45 @@
 				/>
 			</div>
 
-			<div class="routes">
+			<div class="route-row is-key">
+				<Icon name="pin" class="w-4 h-4 route-icon" strokeWidth={1.75} />
+				<span class="route-label">Global Override</span>
+				<InfoTip
+					text="Your routing below and each chat's own connection are kept, and apply again when you switch this off."
+				/>
+				<Select
+					variant="compact"
+					class="pill-select"
+					aria-label="Global Override connection"
+					value={connectionStore.override.connectionId ?? ''}
+					onchange={(e) => connectionStore.setOverrideConnection((e.currentTarget as HTMLSelectElement).value)}
+				>
+					{#if !connectionStore.override.connectionId}
+						<option value="" disabled>Choose a connection</option>
+					{/if}
+					{#each connections as c (c.id)}
+						<option value={c.id}>{optionLabel(c)}</option>
+					{/each}
+				</Select>
+				<Toggle
+					size="sm"
+					label="Global Override"
+					checked={!!override}
+					disabled={!connectionStore.override.connectionId}
+					onchange={(on) => connectionStore.setOverrideActive(on)}
+				/>
+			</div>
+			<p class="override-note" class:is-on={!!override} role="status">
+				{#if override}
+					Every model call is going to “{override.name}”, including chats that set their own
+					connection. The routing below is not in use.
+				{:else}
+					Switch on to send every model call to one connection, including chats that set their own.
+				{/if}
+			</p>
+			<div class="routes-divider is-apart"></div>
+
+			<div class="routes" class:is-standby={!!override}>
 				{#each KEY_POINTS as point (point.id)}
 					{@render routeRow(point, true)}
 				{/each}
@@ -199,13 +245,16 @@
 							<div class="conn-text">
 								<span class="conn-name">{c.name}</span>
 								<span class="conn-sub">{providerLabel(c.provider)} · {modelShort(c.model)}</span>
-								{#if points.length}
+								{#if points.length || override?.id === c.id}
 									<div class="conn-points">
+										{#if override?.id === c.id}
+											<span class="point-chip">Global Override</span>
+										{/if}
 										{#if points.length === ASSIGNMENT_IDS.length}
-											<span class="point-chip">Everything</span>
+											<span class="point-chip" class:is-standby={!!override}>Everything</span>
 										{:else}
 											{#each points as p (p)}
-												<span class="point-chip">{POINT_LABELS[p] ?? p}</span>
+												<span class="point-chip" class:is-standby={!!override}>{POINT_LABELS[p] ?? p}</span>
 											{/each}
 										{/if}
 									</div>
@@ -274,9 +323,32 @@
 		gap: 0.45rem;
 	}
 
+	/* Kept, editable, and used by nothing while the override is on. */
+	.routes.is-standby,
+	.point-chip.is-standby {
+		opacity: 0.55;
+	}
+
+	.override-note {
+		margin: 0.4rem 0 0;
+		font-family: var(--font-ui);
+		font-size: 0.74rem;
+		line-height: 1.45;
+		color: var(--color-text-muted);
+	}
+
+	.override-note.is-on {
+		color: var(--color-text-primary);
+	}
+
 	.routes-divider {
 		margin: 0.25rem 0;
 		border-top: 1px solid color-mix(in srgb, var(--color-border-subtle) 60%, transparent);
+	}
+
+	/* Outside the list, so the gap its rows give the other divider is spelled here. */
+	.routes-divider.is-apart {
+		margin: 0.7rem 0;
 	}
 
 	/* One thin line per point. Wraps instead of squeezing: in a narrow dock the

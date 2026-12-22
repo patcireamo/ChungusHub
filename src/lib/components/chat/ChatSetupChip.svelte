@@ -92,6 +92,8 @@
 		 *  on the app's value, and this is what stops the row pretending it was never
 		 *  claimed. It belongs at level 2, where the reader is deciding about this category. */
 		lost: string | null;
+		/** Something outside this chat decides the row for now, whatever is picked here. */
+		overruled?: string | null;
 		options: SetupOption[];
 		/** What this chat claimed, so the rows can wear their checks. Empty = following the
 		 *  app, or, where the category adds rather than replaces, adding nothing. */
@@ -139,8 +141,12 @@
 	let liveConnection = $derived(chatConnectionId(chat));
 	let appConnection = $derived(connectionStore.connectionFor('primary'));
 	let connection = $derived(
-		liveConnection ? connectionStore.get(liveConnection) ?? appConnection : appConnection
+		liveConnection
+			? connectionStore.connectionFor({ connection: liveConnection }) ?? appConnection
+			: appConnection
 	);
+	/** The Global Override, which outranks this chat's own pick while it is on. */
+	let connectionOverride = $derived(connectionStore.activeOverride());
 
 	// ===== Character version =====
 
@@ -263,11 +269,17 @@
 				label: 'Connection',
 				noun: 'connections',
 				value: connection?.name ?? 'No connection',
-				diverged: liveConnection !== null && liveConnection !== connectionStore.assignmentFor('primary'),
+				diverged:
+					!connectionOverride &&
+					liveConnection !== null &&
+					liveConnection !== connectionStore.assignmentFor('primary'),
 				lost:
 					claimedConnection !== null && liveConnection === null
 						? "The connection this chat named is gone. It is sending on the app's."
 						: null,
+				overruled: connectionOverride
+					? `Global Override is on in Settings → Connections, so every chat sends on “${connectionOverride.name}”. A pick here applies once it is off.`
+					: null,
 				options: connectionStore.list().map((c) => ({ id: c.id, name: c.name })),
 				picked: only(liveConnection),
 				multi: false,
@@ -568,6 +580,9 @@
 					<!-- Level 2: the same panel, one category's list. -->
 					{#if active.lost}
 						<p class="setup-note is-lost">{active.lost}</p>
+					{/if}
+					{#if active.overruled}
+						<p class="setup-note is-lost">{active.overruled}</p>
 					{/if}
 
 					{#if searchable}
@@ -876,7 +891,8 @@
 	}
 
 	/* A claim naming something deleted, in the colour the New Chat Defaults row says the same
-	   thing in: one state, one reading, wherever the reader meets it. */
+	   thing in: one state, one reading, wherever the reader meets it. An overruled row wears
+	   it too, since there as well the pick is not what the chat runs on. */
 	.setup-note.is-lost {
 		color: var(--color-warning);
 	}

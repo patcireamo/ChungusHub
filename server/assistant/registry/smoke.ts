@@ -1172,6 +1172,13 @@ async function main() {
 	check('projection carries the safe fields', res.msg.connections[0]?.model === 'deepseek/v3' && res.msg.connections[0]?.generation?.temperature === 1.1);
 	check('projection excludes credentials and endpoints', !JSON.stringify(res.msg).includes('MUST-NEVER-SURFACE') && !JSON.stringify(res.msg).includes('example.com'));
 	check('assignments resolve + name the missing one', res.msg.assignments.primary?.model === 'deepseek/v3' && res.msg.assignments.assistant?.missingConnectionId === 'ghost');
+	check('no override reads as none', res.msg.override === undefined);
+	serverDb.setSetting('connectionOverride', JSON.stringify({ connectionId: 'c1', active: true }));
+	res = await call('read_connection_state', {});
+	check('an active override is reported beside the assignments', res.msg.override?.connection === 'Main' && res.msg.assignments.assistant?.missingConnectionId === 'ghost');
+	serverDb.setSetting('connectionOverride', JSON.stringify({ connectionId: 'c1', active: false }));
+	res = await call('read_connection_state', {});
+	check('a switched-off override is not reported', res.msg.override === undefined);
 
 	console.log('===== prompt trace =====');
 	r = await call('read_prompt_log', {});
