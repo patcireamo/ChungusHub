@@ -248,8 +248,9 @@
 		quoted = memoryStore.plannedResummarizeWork(e.id);
 		if (quoted.total === 0) return;
 		redoTarget = { id: e.id, label: span ? `turns #${span.from} to #${span.to}` : 'its turns' };
-		if (quoted.total >= CONFIRM_ABOVE) redoConfirmOpen = true;
-		else void redo();
+		// Always asked, even for one call: unlike Summarize, this throws a summary away, and
+		// it may be one the reader edited by hand.
+		redoConfirmOpen = true;
 	}
 
 	async function redo() {
@@ -629,7 +630,7 @@
 <ConfirmDialog
 	open={redoConfirmOpen}
 	title="Summarize these turns again"
-	message={`Replace this summary with a new one read from ${redoTarget?.label ?? 'its turns'}? This costs about ${priceOf(quoted)}, roughly ${quoted.total} model calls. Until it finishes, the turns after it are sent word-for-word.`}
+	message={`Replace this summary with a new one read from ${redoTarget?.label ?? 'its turns'}? Any edits you made to it are lost. This costs about ${priceOf(quoted)}, roughly ${quoted.total} ${quoted.total === 1 ? 'model call' : 'model calls'}. Until it finishes, the turns after it are sent word-for-word.`}
 	confirmLabel="Summarize again"
 	onConfirm={redo}
 	onCancel={() => {
