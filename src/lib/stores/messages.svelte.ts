@@ -1,4 +1,13 @@
-import type { Message, MessageAttachment, EditAction, DeleteAction, RegenerateAction, BranchLabel } from '$lib/types/chat';
+import type {
+	Chat,
+	GroupMember,
+	Message,
+	MessageAttachment,
+	EditAction,
+	DeleteAction,
+	RegenerateAction,
+	BranchLabel
+} from '$lib/types/chat';
 import type { LLMMessage } from '$lib/types/llm';
 import { db } from '$lib/services/database';
 import { chatStore } from './chat.svelte';
@@ -27,6 +36,15 @@ import { steeringStore } from './steering.svelte';
 import { steeringTargetForChat } from '$lib/types/steering';
 import type { LorebookTrigger } from '$lib/lorebook/types';
 import { countMessages, tokenCalibration } from '$lib/tokenizer';
+import {
+	groupMemberById,
+	isGroupChat,
+	orderedGroupMembers,
+	planGroupSpeakers,
+	replaceNeedsConfirm,
+	replaceRemovalFor
+} from '$lib/utils/group-plan';
+import { groupSpeakerPicker, type GroupSpeakerPurpose } from './groupSpeakerPicker.svelte';
 
 /**
  * The texts of the one-shot notes the commit REALLY spent, for the chat's reuse list.
@@ -42,6 +60,24 @@ function spentSteeringTexts(
 ): string[] {
 	const spent = new Set(result.spentSteeringIds);
 	return rode.filter((note) => spent.has(note.id)).map((note) => note.text);
+}
+
+interface GenerationOutcome {
+	messageId: string | null;
+	cancelled: boolean;
+	aborted: boolean;
+	reattached: boolean;
+}
+
+/** A Replace of the newest turn, pinned to the target and speaker chosen before any dialog. */
+export interface LastReplacePlan {
+	chatId: string;
+	messageId: string;
+	note?: string;
+	speakerCharacterId: string | null;
+	count: number;
+	branches: number;
+	needsConfirm: boolean;
 }
 
 class MessageStore {
@@ -80,6 +116,219 @@ class MessageStore {
 		return promptHoldStore.holding || this.isProcessing || this.isStreaming;
 	}
 
+	/** One-shot speaker selection for the next send: a member id, `'round'`, or null. */
+	private choice = $state<{
+		chatId: string;
+		leafId: string | null;
+		viewRevision: number;
+		value: string;
+	} | null>(null);
+
+	/** While a round is running: the current speaker and its step, e.g. `Elara · 2/3`. */
+	roundProgress = $state<string | null>(null);
+
+	/** Set by Stop so a round stops before asking for the next answer, even between calls. */
+	private stopRequested = false;
+
+	get groupChoice(): string | 'round' | null {
+		const choice = this.choice;
+		const state = chatStore.currentChatState;
+		if (!choice || !state) return null;
+		if (state.chat.id !== choice.chatId) return null;
+		if ((state.chat.activeLeafId ?? null) !== choice.leafId) return null;
+		if (choice.viewRevision !== chatStore.viewRevision) return null;
+		if (!isGroupChat(state.chat)) return null;
+		if (choice.value !== 'round' && !groupMemberById(state.chat, choice.value)) return null;
+		return choice.value;
+	}
+
+	set groupChoice(value: string | 'round' | null) {
+		this.chooseSpeaker(value);
+	}
+
+	/** Planned speakers for the next send, from mode, one-time choice and active path. */
+	get groupPlan(): string[] {
+		const state = chatStore.currentChatState;
+		if (!state) return [];
+		return planGroupSpeakers(state.chat, state.activePath, this.groupChoice);
+	}
+
+	/** Select who answers next (`'round'` for the whole cast) or clear with null. */
+	chooseSpeaker(choice: string | null): void {
+		const state = chatStore.currentChatState;
+		if (!choice || !state || !isGroupChat(state.chat)) {
+			this.choice = null;
+			return;
+		}
+		if (choice !== 'round' && !groupMemberById(state.chat, choice)) {
+			this.choice = null;
+			return;
+		}
+		this.choice = {
+			chatId: state.chat.id,
+			leafId: state.chat.activeLeafId ?? null,
+			viewRevision: chatStore.viewRevision,
+			value: choice
+		};
+	}
+
+	private clearGroupChoice(): void {
+		this.choice = null;
+	}
+
+	/** Keep a one-time choice across our own append on the same branch; switching branch or
+	 *  chat still expires it through the leaf/view checks above. */
+	private keepChoiceAtLeaf(chatId: string, value: string | null, newLeafId: string): void {
+		if (!value) return;
+		const state = chatStore.currentChatState;
+		if (!state || state.chat.id !== chatId || !isGroupChat(state.chat)) return;
+		this.choice = {
+			chatId,
+			leafId: newLeafId,
+			viewRevision: chatStore.viewRevision,
+			value
+		};
+	}
+
+	private withSpeaker(context: PromptBuildContext, speakerCharacterId?: string): PromptBuildContext {
+		if (speakerCharacterId) context.speakerCharacterId = speakerCharacterId;
+		return context;
+	}
+
+	/**
+	 * Put a missing original group speaker back into the cast when its card still exists.
+	 * Returns false when the card is gone or the member is already present, so callers can
+	 * keep reporting the real blocker instead of silently substituting another figure.
+	 */
+	async readdGroupSpeaker(chatId: string, characterId: string): Promise<boolean> {
+		const chat = await db.getChat(chatId);
+		if (!chat || !isGroupChat(chat)) return false;
+		if (groupMemberById(chat, characterId)) return true;
+		const entry = (await db.getLibraryEntry(characterId)) as { type?: string } | null;
+		if (!entry || entry.type !== 'character') return false;
+		const members = orderedGroupMembers(chat).map((member) => ({
+			characterId: member.characterId,
+			characterVersionId: member.characterVersionId,
+			muted: member.muted
+		}));
+		members.push({ characterId, characterVersionId: null, muted: false });
+		await chatStore.updateGroup(chat.id, chat.groupRev ?? 0, chat.groupMode ?? 'rotate', members);
+		return true;
+	}
+
+	/**
+	 * Before a retry/continue reuses an original group speaker who left the cast, ask
+	 * explicitly. Returns null when consent was declined or no host could ask, so the caller
+	 * aborts without touching the group or history or calling a model. A missing card returns
+	 * the chat unchanged and lets assertGroupSpeakerReady report that blocker.
+	 */
+	private async restoreOriginalGroupSpeaker(
+		chat: Chat,
+		characterId: string,
+		speakerName?: string | null
+	): Promise<Chat | null> {
+		if (groupMemberById(chat, characterId)) return chat;
+		const entry = (await db.getLibraryEntry(characterId)) as
+			| { type?: string; identity?: { name?: string } }
+			| null;
+		if (!entry || entry.type !== 'character') return chat;
+		const label =
+			speakerName?.trim() || entry.identity?.name?.trim() || 'This character';
+		const approved = await groupSpeakerPicker.requestReadd({
+			chatId: chat.id,
+			characterId,
+			label
+		});
+		if (!approved) return null;
+		if (!(await this.readdGroupSpeaker(chat.id, characterId))) return chat;
+		const latest = await db.getChat(chat.id);
+		return latest && isGroupChat(latest) ? latest : chat;
+	}
+
+	/** Resolve who answers Generate for this user turn, opening the picker in Manual mode. */
+	async chooseSpeakerForMessage(messageId: string): Promise<string | null> {
+		if (this.isProcessing) return null;
+		const state = chatStore.currentChatState;
+		if (!state) return null;
+		const freshChat = await db.getChat(state.chat.id);
+		if (!freshChat || !isGroupChat(freshChat)) return null;
+		const freshMessages = await chatStore.freshMessages(freshChat.id);
+		const path = findActivePath(freshMessages, messageId);
+		if (path.length === 0) return null;
+		const plan = planGroupSpeakers(freshChat, path, this.groupChoice);
+		if (plan[0]) return plan[0];
+		const picked = await this.chooseExplicitSpeaker(freshChat, 'generate');
+		if (!picked.characterId) {
+			if (!picked.cancelled) {
+				toastStore.warning('Choose which character should answer first.');
+			}
+			return null;
+		}
+		return picked.characterId;
+	}
+
+	/** Refuse generation when a card, version binding or membership is missing. */
+	private async assertGroupSpeakerReady(chat: Chat, characterId: string): Promise<GroupMember> {
+		const member = groupMemberById(chat, characterId);
+		if (!member) {
+			throw new Error('That character is no longer in this group. Open Manage group to repair the cast.');
+		}
+		const entry = (await db.getLibraryEntry(characterId)) as { type?: string } | null;
+		if (!entry || entry.type !== 'character') {
+			throw new Error(
+				`The character card for ${member.label} is missing. Open Manage group to repair the cast.`
+			);
+		}
+		if (member.characterVersionId) {
+			const version = await db.getCharacterVersion(member.characterVersionId);
+			if (!version || version.entryId !== characterId) {
+				throw new Error(
+					`The pinned version for ${member.label} is invalid. Open Manage group to repair the cast.`
+				);
+			}
+		} else {
+			const versions = await db.getAllCharacterVersions();
+			if (versions.some((version) => version.entryId === characterId)) {
+				throw new Error(
+					`${member.label} has no pinned character version. Open Manage group to repair the cast.`
+				);
+			}
+		}
+		return member;
+	}
+
+	/** One-time member choice, else the shared picker when a dialog host is mounted. */
+	private async chooseExplicitSpeaker(
+		chat: Chat,
+		purpose: GroupSpeakerPurpose,
+		explicit?: string
+	): Promise<{ characterId: string | null; usedChoice: boolean; cancelled: boolean }> {
+		if (explicit) {
+			const member = groupMemberById(chat, explicit);
+			if (member) return { characterId: member.characterId, usedChoice: false, cancelled: false };
+		}
+		const choice = this.groupChoice;
+		if (choice && choice !== 'round') {
+			const member = groupMemberById(chat, choice);
+			if (member) return { characterId: member.characterId, usedChoice: true, cancelled: false };
+		}
+		if (!groupSpeakerPicker.hasHost) {
+			return { characterId: null, usedChoice: false, cancelled: false };
+		}
+		const picked = await groupSpeakerPicker.request({
+			chatId: chat.id,
+			purpose,
+			members: orderedGroupMembers(chat)
+		});
+		if (!picked) return { characterId: null, usedChoice: false, cancelled: true };
+		const member = groupMemberById(chat, picked);
+		return {
+			characterId: member?.characterId ?? null,
+			usedChoice: false,
+			cancelled: member === null
+		};
+	}
+
 	/**
 	 * Send the composer's draft as a user turn and generate the reply to it.
 	 *
@@ -91,72 +340,199 @@ class MessageStore {
 	async sendMessage(content: string, attachments?: MessageAttachment[], onCommit?: () => void): Promise<void> {
 		if (this.isProcessing) return;
 		this.isProcessing = true;
+		this.stopRequested = false;
+		this.roundProgress = null;
 		const held = promptHoldStore.armed('send');
-		if (!held) onCommit?.();
+		let draftCommitted = false;
+		const commitDraft = () => {
+			if (draftCommitted) return;
+			draftCommitted = true;
+			onCommit?.();
+		};
 
 		try {
 			const state = chatStore.currentChatState;
 			if (!state) throw new Error('No active chat');
+			const chat = state.chat;
+			const isGroup = isGroupChat(chat);
+			const expectedLeafId = chat.activeLeafId;
+			const expectedGroupRev = chat.groupRev ?? 0;
+			// A group send that turns out to conflict must keep the draft, so its commit
+			// happens only after the row really landed; a single chat keeps its old timing.
+			if (!held && !isGroup) commitDraft();
 
 			// The turn is BUILT here and inserted further down, after the hold releases: a
 			// review the reader cancels has to leave the chat exactly as they found it, and a
 			// row written first would already be in the tree. The same object rides the prompt
 			// and the insert, so what was reviewed and what is stored cannot be two turns.
 			const draftTurn = this.buildMessageRow({
-				chatId: state.chat.id,
-				parentId: state.chat.activeLeafId,
+				chatId: chat.id,
+				parentId: expectedLeafId,
 				role: 'user',
 				content,
 				attachments: attachments?.length ? attachments : null
 			});
 
-			const path = state.chat.activeLeafId
-				? findActivePath(await chatStore.freshMessages(state.chat.id), state.chat.activeLeafId)
+			const path = expectedLeafId
+				? findActivePath(await chatStore.freshMessages(chat.id), expectedLeafId)
 				: [];
-			const prompt = await this.prepare('send', {
-				chatId: state.chat.id,
-				chatMessages: [...path, draftTurn],
-				lorebookTrigger: 'normal'
-			});
-			// Cancelled at the review: nothing has been written, and the composer still holds
-			// the draft because `onCommit` was never called.
-			if (!prompt) return;
-			if (held) onCommit?.();
+			const choice = isGroup ? this.groupChoice : null;
+			const plan = isGroup ? planGroupSpeakers(chat, path, choice) : [];
+			const sendOnly = isGroup && plan.length === 0;
+			for (const characterId of plan) await this.assertGroupSpeakerReady(chat, characterId);
+
+			let prompt: BuiltPrompt | null = null;
+			if (!sendOnly) {
+				prompt = await this.prepare(
+					'send',
+					this.withSpeaker(
+						{
+							chatId: chat.id,
+							chatMessages: [...path, draftTurn],
+							lorebookTrigger: 'normal'
+						},
+						isGroup ? plan[0] : undefined
+					)
+				);
+				// Cancelled at the review: nothing has been written, and the composer still holds
+				// the draft, the choice and the attachments because `onCommit` was never called.
+				if (!prompt) return;
+				if (!isGroup && held) commitDraft();
+			}
 
 			// The active leaf usually has no children, but after a cancelled "alternate"
 			// regenerate it can, so never collide with an existing sibling index. Claimed at
 			// the insert rather than at the build: a review left open must not reserve a slot.
 			const userMessage: Message = {
 				...draftTurn,
-				siblingIndex: await db.getNextSiblingIndex(state.chat.id, state.chat.activeLeafId)
+				siblingIndex: await db.getNextSiblingIndex(chat.id, expectedLeafId)
 			};
-			await this.persistMessageRow(userMessage);
-
-			// Update active leaf and root if needed
-			if (!state.chat.rootMessageId) {
-				await db.updateChat(
-					{
-						id: state.chat.id,
-						rootMessageId: userMessage.id,
-						activeLeafId: userMessage.id
-					},
-					{ touchUpdatedAt: true }
-				);
+			if (isGroup) {
+				await db.appendGroupMessage(userMessage, expectedLeafId, expectedGroupRev);
+				if (userMessage.role === 'user') {
+					chatCastStore.setPersonaForChat(chat.id, userMessage.personaId);
+				}
+				this.clearGroupChoice();
+				commitDraft();
 			} else {
-				await db.updateChatActiveLeaf(state.chat.id, userMessage.id, { touchUpdatedAt: true });
+				await this.persistMessageRow(userMessage);
+				await this.updateSingleChatPointers(state.chat, userMessage.id);
 			}
 
-			await chatStore.refreshChat(state.chat.id);
+			await chatStore.refreshChat(chat.id);
 
-			// Generate LLM response from the prompt the review released.
-			await this.generateResponse(state.chat.id, userMessage.id, prompt);
+			if (sendOnly || !prompt) return;
+			if (!isGroup) {
+				// Generate LLM response from the prompt the review released.
+				await this.generateResponse(chat.id, userMessage.id, prompt);
+				return;
+			}
+			if (plan.length === 1) {
+				await this.generateResponse(chat.id, userMessage.id, prompt, 'chat', {
+					speakerCharacterId: plan[0],
+					expectedGroupRev
+				});
+				return;
+			}
+			await this.runGroupRound(chat.id, plan, userMessage.id, prompt, expectedGroupRev);
 		} catch (error) {
 			if (error instanceof Error && error.name !== 'AbortError') {
 				toastStore.failed('generate the reply', error);
 			}
 		} finally {
 			this.isProcessing = false;
+			this.stopRequested = false;
+			this.roundProgress = null;
 		}
+	}
+
+	/** Point a single-character chat's root/leaf at a freshly inserted turn. */
+	private async updateSingleChatPointers(chat: Chat, messageId: string): Promise<void> {
+		if (!chat.rootMessageId) {
+			await db.updateChat(
+				{
+					id: chat.id,
+					rootMessageId: messageId,
+					activeLeafId: messageId
+				},
+				{ touchUpdatedAt: true }
+			);
+		} else {
+			await db.updateChatActiveLeaf(chat.id, messageId, { touchUpdatedAt: true });
+		}
+	}
+
+	/**
+	 * Run a group round serially: each answer is committed, the tree reloaded, the next
+	 * prompt rebuilt (with its own review pass) and sent only if branch, cast revision and
+	 * connection are still the same. Stop ends the whole round, including between calls.
+	 */
+	private async runGroupRound(
+		chatId: string,
+		speakers: string[],
+		parentId: string,
+		firstPrompt: BuiltPrompt,
+		expectedGroupRev: number
+	): Promise<void> {
+		let currentLeaf = parentId;
+		let built: BuiltPrompt | null = firstPrompt;
+		try {
+			for (let index = 0; index < speakers.length; index += 1) {
+				if (this.stopRequested) break;
+				const speakerId = speakers[index];
+				const chatNow = await db.getChat(chatId);
+				if (!chatNow || !isGroupChat(chatNow)) break;
+				if ((chatNow.groupRev ?? 0) !== expectedGroupRev) break;
+				if ((chatNow.activeLeafId ?? null) !== currentLeaf) break;
+				const member = await this.assertGroupSpeakerReady(chatNow, speakerId);
+				if (this.stopRequested) break;
+				if (index > 0) {
+					const messages = await chatStore.freshMessages(chatId);
+					const path = findActivePath(messages, currentLeaf);
+					built = await this.prepare(
+						'send',
+						this.withSpeaker({ chatId, chatMessages: path, lorebookTrigger: 'normal' }, speakerId)
+					);
+					if (!built || this.stopRequested) break;
+				}
+				if (!built) break;
+				this.roundProgress = `${member.label} · ${index + 1}/${speakers.length}`;
+				const outcome = await this.generateResponseOutcome(chatId, currentLeaf, built, 'chat', {
+					speakerCharacterId: speakerId,
+					expectedGroupRev
+				});
+				this.roundProgress = null;
+				if (!outcome.messageId) break;
+				// A stopped partial answer may still have stored a row; the round ends either way.
+				if (outcome.cancelled || outcome.aborted || outcome.reattached) break;
+				const after = await db.getChat(chatId);
+				if (
+					!after ||
+					!isGroupChat(after) ||
+					(after.groupRev ?? 0) !== expectedGroupRev ||
+					(after.activeLeafId ?? null) !== outcome.messageId
+				) {
+					break;
+				}
+				currentLeaf = outcome.messageId;
+				built = null;
+			}
+		} finally {
+			this.roundProgress = null;
+		}
+	}
+
+	/** A group replacement may delete the old turn only when the new answer fully succeeded
+	 *  AND landed on the branch the action started on. A stopped/partial answer, a failed
+	 *  call, or a commit written behind a branch switch leaves the old turn and its branch
+	 *  untouched. */
+	private async groupReplacementLanded(
+		chatId: string,
+		outcome: GenerationOutcome | null
+	): Promise<boolean> {
+		if (!outcome?.messageId || outcome.cancelled || outcome.aborted) return false;
+		const after = await db.getChat(chatId);
+		return after?.activeLeafId === outcome.messageId;
 	}
 
 	/** Generate an assistant reply under `parentId` from a prompt `prepare` has already built
@@ -168,11 +544,34 @@ class MessageStore {
 		chatId: string,
 		parentId: string,
 		prompt: BuiltPrompt,
-		source: 'chat' | 'rewrite' = 'chat'
+		source: 'chat' | 'rewrite' = 'chat',
+		options: {
+			speakerCharacterId?: string;
+			expectedGroupRev?: number;
+			expectedLeafId?: string | null;
+		} = {}
 	): Promise<string | null> {
+		const outcome = await this.generateResponseOutcome(chatId, parentId, prompt, source, options);
+		return outcome.messageId;
+	}
+
+	private async generateResponseOutcome(
+		chatId: string,
+		parentId: string,
+		prompt: BuiltPrompt,
+		source: 'chat' | 'rewrite' = 'chat',
+		options: {
+			speakerCharacterId?: string;
+			expectedGroupRev?: number;
+			expectedLeafId?: string | null;
+		} = {}
+	): Promise<GenerationOutcome> {
 		const { messages, target: callTarget, lorebook, oneShotSteering } = prompt;
 		this.abortController = new AbortController();
-		chatStore.startStream(chatId);
+		chatStore.startStream(
+			chatId,
+			options.speakerCharacterId ? { speakerCharacterId: options.speakerCharacterId } : {}
+		);
 
 		try {
 			// The turn is written by the SERVER, from this placement, the moment the model
@@ -180,6 +579,16 @@ class MessageStore {
 			// mid-reply would otherwise have nowhere to put the answer it paid for. The leaf
 			// is named as it stands now, so a commit that lands after the reader walked to
 			// another branch leaves them where they are (architecture/chat-sessions.md).
+			const commit: import('$shared/generation').GenerationCommit = {
+				chatId,
+				parentId,
+				expectedLeafId: options.expectedLeafId !== undefined ? options.expectedLeafId : parentId,
+				claimsRoot: false,
+				lorebook,
+				spendSteeringIds: oneShotSteering.map((note) => note.id)
+			};
+			if (options.speakerCharacterId) commit.speakerCharacterId = options.speakerCharacterId;
+			if (options.expectedGroupRev !== undefined) commit.expectedGroupRev = options.expectedGroupRev;
 			const result = await llmService.complete(callTarget, {
 				messages,
 				source,
@@ -190,27 +599,23 @@ class MessageStore {
 					chatStore.appendStreamingThinking(token);
 				},
 				signal: this.abortController.signal,
-				commit: {
-					chatId,
-					parentId,
-					expectedLeafId: parentId,
-					claimsRoot: false,
-					lorebook,
-					spendSteeringIds: oneShotSteering.map((note) => note.id)
-				}
+				commit
 			});
 
 			// The wait is over and the reader was not the one who ended it, so this is the
 			// moment worth a sound. Cancelled is the one ending that stays silent: they were
 			// already here, their finger was on the button.
-			if (result.finishReason !== 'cancelled') notifySound('reply-done');
+			const cancelled = result.finishReason === 'cancelled';
+			if (!cancelled) notifySound('reply-done');
 
 			// A stop mid-stream comes back as a normal result carrying everything that
 			// streamed before it, and that text is persisted as the turn like any other
 			// reply. The user watched it arrive and stopped because they had enough.
 			// Only a stop before the first token has nothing to keep, which the commit
 			// refuses on the same rule and reports back as no row at all.
-			if (!result.committedMessageId) return null;
+			if (!result.committedMessageId) {
+				return { messageId: null, cancelled, aborted: false, reattached: !!result.reattached };
+			}
 
 			// Teach the per-model token calibration from the provider's real prompt_tokens.
 			tokenCalibration.record(result.model, countMessages(messages, result.model), result.usage.promptTokens);
@@ -224,12 +629,17 @@ class MessageStore {
 
 			// Fire the memory sidecar in background (don't await).
 			this.triggerMemoryMaintenance(chatId);
-			return result.committedMessageId;
+			return {
+				messageId: result.committedMessageId,
+				cancelled,
+				aborted: false,
+				reattached: !!result.reattached
+			};
 		} catch (error) {
 			if (error instanceof Error && error.name === 'AbortError') {
 				// A stop the server never answered (dead socket, or it aborted before the
 				// stream opened): nothing streamed, nothing to keep.
-				return null;
+				return { messageId: null, cancelled: true, aborted: true, reattached: false };
 			}
 			notifySound('failed');
 			// The turn is the server's to write, so a break on this side says nothing about
@@ -295,6 +705,8 @@ class MessageStore {
 						role: message.role,
 						content: newContent,
 						personaId: message.personaId,
+						speakerCharacterId: message.speakerCharacterId ?? null,
+						speakerName: message.speakerName ?? null,
 						attachments: message.attachments,
 						siblingIndex: nextSiblingIndex
 					});
@@ -616,9 +1028,16 @@ class MessageStore {
 
 	/** With a note, the reply is rewritten to it instead of rolled again. A blank note is a plain
 	 *  retry, so an empty composer box and a bare `/retry` need no case of their own. */
-	async retryMessageResponse(messageId: string, action: RegenerateAction = 'replace', note?: string): Promise<void> {
+	async retryMessageResponse(
+		messageId: string,
+		action: RegenerateAction = 'replace',
+		note?: string,
+		options: { speakerCharacterId?: string } = {}
+	): Promise<void> {
 		if (this.isProcessing) return;
 		this.isProcessing = true;
+		this.stopRequested = false;
+		this.roundProgress = null;
 		const rewriteNote = note?.trim() || null;
 
 		try {
@@ -630,20 +1049,65 @@ class MessageStore {
 			if (rewriteNote && message.role !== 'assistant') {
 				throw new Error('This turn is yours, and only a reply can be rewritten');
 			}
+			const isGroup = isGroupChat(state.chat);
 
 			if (message.role === 'assistant') {
 				const parentId = message.parentId;
 				if (!parentId) {
 					throw new Error('Cannot regenerate: assistant message has no parent');
 				}
+				let speakerCharacterId: string | undefined;
+				let expectedGroupRev: number | undefined;
+				if (isGroup) {
+					let freshChat = await db.getChat(state.chat.id);
+					if (!freshChat || !isGroupChat(freshChat)) throw new Error('This group no longer exists.');
+					speakerCharacterId = message.speakerCharacterId ?? undefined;
+					if (!speakerCharacterId) {
+						const plan = planGroupSpeakers(freshChat, state.activePath, this.groupChoice);
+						speakerCharacterId = plan[0] ?? undefined;
+					}
+					if (!speakerCharacterId) {
+						toastStore.warning('This reply has no character in the group. Choose one with Manage group.');
+						return;
+					}
+					const restored = await this.restoreOriginalGroupSpeaker(
+						freshChat,
+						speakerCharacterId,
+						message.speakerName
+					);
+					if (!restored) return;
+					freshChat = restored;
+					await this.assertGroupSpeakerReady(freshChat, speakerCharacterId);
+					expectedGroupRev = freshChat.groupRev ?? 0;
+				}
 				// Before the leaf moves, so a review left open or cancelled never takes the
 				// reply off the reader's screen while they are deciding about it. The path to
 				// the parent is what a retry sends either way: the turn being re-rolled hangs
 				// below it and was never in its own prompt.
 				const prompt = rewriteNote
-					? await this.prepareRewrite(state.chat.id, message.id, parentId, rewriteNote)
-					: await this.prepareFromLeaf('regenerate', state.chat.id, parentId, 'swipe');
+					? await this.prepareRewrite(
+							state.chat.id,
+							message.id,
+							parentId,
+							rewriteNote,
+							speakerCharacterId
+						)
+					: await this.prepareFromLeaf(
+							'regenerate',
+							state.chat.id,
+							parentId,
+							'swipe',
+							speakerCharacterId
+						);
 				if (!prompt) return;
+				if (isGroup && speakerCharacterId) {
+					const latestChat = await db.getChat(state.chat.id);
+					if (!latestChat || !isGroupChat(latestChat)) throw new Error('This group no longer exists.');
+					if ((latestChat.groupRev ?? 0) !== expectedGroupRev) {
+						throw new Error('The group changed while preparing this reply. Reload and try again.');
+					}
+					await this.assertGroupSpeakerReady(latestChat, speakerCharacterId);
+				}
 
 				const prevLeafId = state.chat.activeLeafId;
 
@@ -653,13 +1117,34 @@ class MessageStore {
 				// has one running, and a refusal arriving after the delete leaves the reader
 				// with neither the old reply nor a new one. Nothing is thrown away until there
 				// is something to throw it away for.
-				await db.updateChatActiveLeaf(state.chat.id, parentId, { touchUpdatedAt: action === 'replace' });
-
-				await chatStore.refreshCurrentChat();
+				// Single chats keep the historical leaf retarget. A group keeps the original
+				// expectedLeafId in its commit instead: moving or restoring the leaf here would
+				// overwrite a branch the reader switched to while the review was open.
+				if (!isGroup) {
+					await db.updateChatActiveLeaf(state.chat.id, parentId, { touchUpdatedAt: action === 'replace' });
+					await chatStore.refreshCurrentChat();
+				}
 				let newId: string | null = null;
+				let outcome: GenerationOutcome | null = null;
 				try {
-					newId = await this.generateResponse(state.chat.id, parentId, prompt, rewriteNote ? 'rewrite' : 'chat');
-					if (newId && action === 'replace') {
+					if (isGroup && speakerCharacterId) {
+						outcome = await this.generateResponseOutcome(
+							state.chat.id,
+							parentId,
+							prompt,
+							rewriteNote ? 'rewrite' : 'chat',
+							{ speakerCharacterId, expectedGroupRev, expectedLeafId: prevLeafId }
+						);
+						newId = outcome.messageId;
+					} else {
+						newId = await this.generateResponse(
+							state.chat.id,
+							parentId,
+							prompt,
+							rewriteNote ? 'rewrite' : 'chat'
+						);
+					}
+					if (action === 'replace' && newId && (!isGroup || (await this.groupReplacementLanded(state.chat.id, outcome)))) {
 						const preDelete = await chatStore.freshMessages(state.chat.id);
 						await db.deleteMessageAndDescendants(message.id);
 						await this.repairCanon(state.chat.id, preDelete);
@@ -668,7 +1153,7 @@ class MessageStore {
 					// Aborted or failed: don't strand the view on the bare parent (the reply the
 					// user was reading would just vanish). Either action restores that exact
 					// reply, since nothing has been deleted by this point.
-					if (!newId) {
+					if (!isGroup && !newId) {
 						const restoreId =
 							prevLeafId ?? findDeepestLeafFromNode(await chatStore.freshMessages(state.chat.id), parentId);
 						await db.updateChatActiveLeaf(state.chat.id, restoreId, { touchUpdatedAt: false });
@@ -679,24 +1164,80 @@ class MessageStore {
 			}
 
 			if (message.role === 'user') {
+				let speakerId: string | undefined = options.speakerCharacterId;
+				let expectedGroupRev: number | undefined;
+				if (isGroup) {
+					const freshChat = await db.getChat(state.chat.id);
+					if (!freshChat || !isGroupChat(freshChat)) throw new Error('This group no longer exists.');
+					if (!speakerId) {
+						const freshMessages = await chatStore.freshMessages(state.chat.id);
+						const pathToMessage = findActivePath(freshMessages, message.id);
+						const plan = planGroupSpeakers(freshChat, pathToMessage, this.groupChoice);
+						speakerId = plan[0];
+					}
+					if (!speakerId) {
+						const picked = await this.chooseExplicitSpeaker(freshChat, 'generate');
+						if (!picked.characterId) {
+							if (!picked.cancelled) {
+								toastStore.warning('Choose which character should answer first.');
+							}
+							return;
+						}
+						speakerId = picked.characterId;
+					}
+					await this.assertGroupSpeakerReady(freshChat, speakerId);
+					expectedGroupRev = freshChat.groupRev ?? 0;
+				}
 				// Re-roll the AI's answer to THIS turn: the user message is never cloned (that's
 				// what the Branch action does). Mirrors the assistant path: replace nukes the replies
 				// below and regenerates one; alternate keeps them and adds a swipeable assistant sibling.
-				const prompt = await this.prepareFromLeaf('regenerate', state.chat.id, message.id, 'swipe');
+				const prompt = await this.prepareFromLeaf(
+					'regenerate',
+					state.chat.id,
+					message.id,
+					'swipe',
+					speakerId
+				);
 				if (!prompt) return;
+				if (isGroup && speakerId) {
+					const latestChat = await db.getChat(state.chat.id);
+					if (!latestChat || !isGroupChat(latestChat)) throw new Error('This group no longer exists.');
+					if ((latestChat.groupRev ?? 0) !== expectedGroupRev) {
+						throw new Error('The group changed while preparing this reply. Reload and try again.');
+					}
+					await this.assertGroupSpeakerReady(latestChat, speakerId);
+				}
 
 				const prevLeafId = state.chat.activeLeafId;
 				// Delete-after, exactly as above: a refused generation must not leave the reader
-				// holding neither the replies it deleted nor a new one.
-				await db.updateChatActiveLeaf(state.chat.id, message.id, { touchUpdatedAt: action === 'replace' });
-				await chatStore.refreshCurrentChat();
+				// holding neither the replies it deleted nor a new one. Groups keep the loaded
+				// leaf as the commit's expectedLeafId and never force the pointer to this user
+				// turn, so a branch switch made during review is not overwritten.
+				if (!isGroup) {
+					await db.updateChatActiveLeaf(state.chat.id, message.id, { touchUpdatedAt: action === 'replace' });
+					await chatStore.refreshCurrentChat();
+				}
 				let newId: string | null = null;
+				let outcome: GenerationOutcome | null = null;
 				try {
-					newId = await this.generateResponse(state.chat.id, message.id, prompt);
-					if (newId && action === 'replace') {
+					if (isGroup && speakerId) {
+						outcome = await this.generateResponseOutcome(state.chat.id, message.id, prompt, 'chat', {
+							speakerCharacterId: speakerId,
+							expectedGroupRev,
+							expectedLeafId: prevLeafId
+						});
+						newId = outcome.messageId;
+					} else {
+						newId = await this.generateResponse(state.chat.id, message.id, prompt, 'chat');
+					}
+					if (action === 'replace' && newId && (!isGroup || (await this.groupReplacementLanded(state.chat.id, outcome)))) {
 						const preDelete = await chatStore.freshMessages(state.chat.id);
+						const newReply = preDelete.find((m) => m.id === newId);
+						const newSpeaker = newReply?.speakerCharacterId ?? speakerId;
 						// Everything under the user turn EXCEPT the reply just written for it.
 						for (const child of preDelete.filter((m) => m.parentId === message.id && m.id !== newId)) {
+							// In a group a different speaker is an alternative branch, not a replacement.
+							if (isGroup && child.speakerCharacterId !== newSpeaker) continue;
 							await db.deleteMessageAndDescendants(child.id);
 						}
 						await this.repairCanon(state.chat.id, preDelete);
@@ -704,7 +1245,7 @@ class MessageStore {
 				} finally {
 					// Nothing has been deleted when the generation produced no row, so the reply
 					// the user was reading is still there to go back to.
-					if (!newId && prevLeafId && prevLeafId !== message.id) {
+					if (!isGroup && !newId && prevLeafId && prevLeafId !== message.id) {
 						await db.updateChatActiveLeaf(state.chat.id, prevLeafId, { touchUpdatedAt: false });
 					}
 					await chatStore.refreshCurrentChat();
@@ -719,6 +1260,8 @@ class MessageStore {
 			}
 		} finally {
 			this.isProcessing = false;
+			this.stopRequested = false;
+			this.roundProgress = null;
 		}
 	}
 
@@ -730,15 +1273,120 @@ class MessageStore {
 		await this.retryMessageResponse(lastMessage.id, action, note);
 	}
 
+	/**
+	 * Resolve everything a Replace of the newest turn needs before the UI asks or deletes:
+	 * the exact target turn, any Manual speaker choice, and the removal count for that choice.
+	 * Returns null when cancelled or when the target moved while the choice was open.
+	 */
+	async prepareLastReplace(note?: string): Promise<LastReplacePlan | null> {
+		const initial = chatStore.currentChatState;
+		if (!initial) return null;
+		const target = initial.activePath[initial.activePath.length - 1];
+		if (!target) return null;
+		const chatId = initial.chat.id;
+		let speakerCharacterId: string | null = null;
+		if (isGroupChat(initial.chat) && target.role === 'user') {
+			speakerCharacterId = await this.chooseSpeakerForMessage(target.id);
+			if (!speakerCharacterId) return null;
+		}
+		const state = chatStore.currentChatState;
+		if (!state || state.chat.id !== chatId) return null;
+		const current = state.activePath[state.activePath.length - 1];
+		if (!current || current.id !== target.id) return null;
+		const removal = replaceRemovalFor(
+			state.chat,
+			state.allMessages,
+			target,
+			this.groupChoice,
+			speakerCharacterId
+		);
+		return {
+			chatId,
+			messageId: target.id,
+			note,
+			speakerCharacterId,
+			count: removal.messages,
+			branches: removal.branches,
+			needsConfirm: replaceNeedsConfirm(state.chat, removal)
+		};
+	}
+
+	/** Run a prepared Replace only if the same chat and newest turn are still in place. */
+	async confirmLastReplace(plan: LastReplacePlan): Promise<boolean> {
+		const state = chatStore.currentChatState;
+		if (!state || state.chat.id !== plan.chatId) return false;
+		const current = state.activePath[state.activePath.length - 1];
+		if (!current || current.id !== plan.messageId) return false;
+		await this.retryMessageResponse(
+			plan.messageId,
+			'replace',
+			plan.note,
+			plan.speakerCharacterId ? { speakerCharacterId: plan.speakerCharacterId } : undefined
+		);
+		return true;
+	}
+
 	/** Stop whichever reply this chat's Stop button is standing for: the one this page is
 	 *  writing, or the one it merely found running (a reply started before a reload, or on
 	 *  another device), which travels by request id instead of a controller. */
 	cancelGeneration(): void {
+		// A round may be between two requests with no controller live yet; the flag stops it
+		// before it asks for the next answer.
+		this.stopRequested = true;
 		if (this.abortController) {
 			this.abortController.abort();
 			return;
 		}
 		chatStore.stopLiveElsewhere();
+	}
+
+	/** Reply now: immediately ask one member to answer at the current leaf, without sending
+	 *  or clearing the composer draft and without consuming the one-time next-send choice. */
+	async replyNow(characterId: string): Promise<void> {
+		if (this.isProcessing) return;
+		this.isProcessing = true;
+		this.stopRequested = false;
+		this.roundProgress = null;
+
+		try {
+			const state = chatStore.currentChatState;
+			if (!state) throw new Error('No active chat');
+			if (!isGroupChat(state.chat)) throw new Error('Reply now is only available in a group chat.');
+			if (state.activePath.length === 0 || !state.chat.activeLeafId) {
+				toastStore.warning('Reply now needs an existing turn in the conversation.');
+				return;
+			}
+			const chat = await db.getChat(state.chat.id);
+			if (!chat || !isGroupChat(chat)) throw new Error('This group no longer exists.');
+			const expectedGroupRev = chat.groupRev ?? 0;
+			const parentId = state.chat.activeLeafId;
+			const keptChoice = this.groupChoice;
+			await this.assertGroupSpeakerReady(chat, characterId);
+			const freshMessages = await chatStore.freshMessages(chat.id);
+			const path = findActivePath(freshMessages, parentId);
+			if (path.length === 0) {
+				toastStore.warning('Reply now needs an existing turn in the conversation.');
+				return;
+			}
+			const prompt = await this.prepare(
+				'send',
+				this.withSpeaker({ chatId: chat.id, chatMessages: path, lorebookTrigger: 'normal' }, characterId)
+			);
+			if (!prompt) return;
+			const newId = await this.generateResponse(chat.id, parentId, prompt, 'chat', {
+				speakerCharacterId: characterId,
+				expectedGroupRev
+			});
+			if (newId) this.keepChoiceAtLeaf(chat.id, keptChoice, newId);
+		} catch (error) {
+			if (error instanceof Error && error.name !== 'AbortError') {
+				toastStore.failed('generate the reply', error);
+			}
+		} finally {
+			this.isProcessing = false;
+			this.stopRequested = false;
+			this.roundProgress = null;
+		}
 	}
 
 	/**
@@ -760,8 +1408,28 @@ class MessageStore {
 		}
 
 		this.isProcessing = true;
+		this.stopRequested = false;
+		this.roundProgress = null;
+		const isGroup = isGroupChat(state.chat);
+		let speakerCharacterId: string | undefined;
 
 		try {
+			if (isGroup) {
+				speakerCharacterId = leaf.speakerCharacterId ?? undefined;
+				if (!speakerCharacterId) {
+					throw new Error('This reply has no character in the group. Choose one with Manage group.');
+				}
+				let freshChat = await db.getChat(state.chat.id);
+				if (!freshChat || !isGroupChat(freshChat)) throw new Error('This group no longer exists.');
+				const restored = await this.restoreOriginalGroupSpeaker(
+					freshChat,
+					speakerCharacterId,
+					leaf.speakerName
+				);
+				if (!restored) return;
+				freshChat = restored;
+				await this.assertGroupSpeakerReady(freshChat, speakerCharacterId);
+			}
 			// Fresh rows, never the state snapshot: the standing rule for long operations.
 			const allMessages = await chatStore.freshMessages(state.chat.id);
 			const target = allMessages.find((m) => m.id === leaf.id);
@@ -778,19 +1446,28 @@ class MessageStore {
 			// The trace this build produces is deliberately dropped: the turn already carries the
 			// record of the scan that opened it, and a continuation is a second scan whose result
 			// never shaped the text already on screen.
-			const prompt = await this.prepare('continue', {
-				chatId: state.chat.id,
-				chatMessages: path,
-				continuation: target,
-				lorebookTrigger: 'continue'
-			});
+			const prompt = await this.prepare(
+				'continue',
+				this.withSpeaker(
+					{
+						chatId: state.chat.id,
+						chatMessages: path,
+						continuation: target,
+						lorebookTrigger: 'continue'
+					},
+					speakerCharacterId
+				)
+			);
 			if (!prompt) return;
 			const { messages, target: callTarget, continuationSent, oneShotSteering } = prompt;
 
 			// After the review, never before it: the bubble must not sit there filling in
 			// while the request behind it is still a question.
 			this.abortController = new AbortController();
-			chatStore.startStream(state.chat.id, { continuingMessageId: leaf.id });
+			chatStore.startStream(state.chat.id, {
+				continuingMessageId: leaf.id,
+				...(speakerCharacterId ? { speakerCharacterId } : {})
+			});
 
 			// The LLM call alone, no db awaits. Continue is the one story path that still
 			// persists its own turn, so this clock is still its own to keep.
@@ -889,6 +1566,8 @@ class MessageStore {
 			chatStore.endStream();
 			this.abortController = null;
 			this.isProcessing = false;
+			this.stopRequested = false;
+			this.roundProgress = null;
 		}
 	}
 
@@ -901,35 +1580,47 @@ class MessageStore {
 	 * `direction` is what the reader typed. Blank means "surprise me"; there is no magic
 	 * string for that, because a sentinel the caller has to spell is a second contract.
 	 */
-	async generateOpeningScene(direction: string): Promise<void> {
+	async generateOpeningScene(direction: string, explicitSpeakerCharacterId?: string): Promise<void> {
 		if (this.isProcessing) return;
 		// The Opening Scene engine can be switched off app-wide (Settings → Engines). Every
 		// trigger hides or refuses when it's off; fail loud if something calls in anyway.
 		if (!featurePromptsStore.openingSceneEnabled) throw new Error('Opening Scene is turned off in Settings → Engines');
 		this.isProcessing = true;
-
+		this.stopRequested = false;
+		this.roundProgress = null;
+		let streamOpen = false;
 		const state = chatStore.currentChatState;
-		if (!state) {
-			this.isProcessing = false;
-			throw new Error('No active chat');
-		}
-
-		this.abortController = new AbortController();
-		chatStore.startStream(state.chat.id, { openingScene: true });
 
 		try {
+			if (!state) throw new Error('No active chat');
 			const chat = await db.getChat(state.chat.id);
 			if (!chat) throw new Error('Chat not found');
+			const isGroup = isGroupChat(chat);
+			let speakerCharacterId: string | undefined;
+			let usedChoice = false;
+			if (isGroup) {
+				const picked = await this.chooseExplicitSpeaker(chat, 'opening', explicitSpeakerCharacterId);
+				if (!picked.characterId) {
+					if (picked.cancelled) return;
+					throw new Error('Choose which character should write the opening scene first.');
+				}
+				speakerCharacterId = picked.characterId;
+				usedChoice = picked.usedChoice;
+				await this.assertGroupSpeakerReady(chat, speakerCharacterId);
+			}
 
 			// Create a virtual user message for {{chatHistory}} to inject (not saved to DB)
 			const sceneIdea = direction.trim() || 'Surprise me with a compelling opening scene.';
-			const openingSceneTemplate = featurePromptsStore.promptFor('openingScene');
+			const openingSceneTemplate = featurePromptsStore.openingScenePromptFor(isGroup);
 			// Global engine macros first, then the flow's own {{idea}} key, a call-site
 			// substitution deliberately not a macros.ts entry. It is NOT {{scenario}}:
 			// that macro belongs to the character card's scenario field, which resolves
 			// normally here alongside this direction.
 			const openingSceneDirection = substitute(openingSceneTemplate, {
-				...resolveMacroValues(openingSceneTemplate, buildLiveMacroContext({ memory: memoryStore.recall })),
+				...resolveMacroValues(
+					openingSceneTemplate,
+					buildLiveMacroContext({ memory: memoryStore.recall, speakerCharacterId })
+				),
 				idea: sceneIdea
 			});
 
@@ -945,8 +1636,8 @@ class MessageStore {
 				attachments: null,
 				createdAt: Date.now(),
 				editedAt: null,
-			minorEditedAt: null,
-			spriteLabel: null,
+				minorEditedAt: null,
+				spriteLabel: null,
 				model: null,
 				provider: null,
 				tokensPrompt: null,
@@ -965,11 +1656,40 @@ class MessageStore {
 			// {{chatHistory}} injects the direction as the one user turn. Rides the engine
 			// target: Opening Scene resolves to its own assignment on the Connections page,
 			// and assembly must follow the serving connection.
-			const { messages, target: callTarget, lorebook, oneShotSteering } = await buildPromptMessages({
-				chatId: chat.id,
-				chatMessages: [virtualUserMessage],
-				target: { engine: 'opening-scene' }
+			const { messages, target: callTarget, lorebook, oneShotSteering } = await buildPromptMessages(
+				this.withSpeaker(
+					{
+						chatId: chat.id,
+						chatMessages: [virtualUserMessage],
+						target: { engine: 'opening-scene' },
+						openingScene: true
+					},
+					speakerCharacterId
+				)
+			);
+
+			this.abortController = new AbortController();
+			chatStore.startStream(state.chat.id, {
+				openingScene: true,
+				...(speakerCharacterId ? { speakerCharacterId } : {})
 			});
+			streamOpen = true;
+
+			const commit: import('$shared/generation').GenerationCommit = {
+				chatId: state.chat.id,
+				parentId: null,
+				// The reader asked for this beginning, so it is the one they land on, unless
+				// they moved on while it was being written. Off the fresh row rather than the
+				// store's snapshot: this is a claim about where the chat stands right now.
+				expectedLeafId: chat.activeLeafId,
+				claimsRoot: true,
+				lorebook,
+				spendSteeringIds: oneShotSteering.map((note) => note.id)
+			};
+			if (isGroup && speakerCharacterId) {
+				commit.speakerCharacterId = speakerCharacterId;
+				commit.expectedGroupRev = chat.groupRev ?? 0;
+			}
 
 			// Written by the SERVER when the model stops, like any reply. A root sibling,
 			// appended after whatever roots are already there, with the sibling index and the
@@ -986,17 +1706,7 @@ class MessageStore {
 					chatStore.appendStreamingThinking(token);
 				},
 				signal: this.abortController.signal,
-				commit: {
-					chatId: state.chat.id,
-					parentId: null,
-					// The reader asked for this beginning, so it is the one they land on, unless
-					// they moved on while it was being written. Off the fresh row rather than the
-					// store's snapshot: this is a claim about where the chat stands right now.
-					expectedLeafId: chat.activeLeafId,
-					claimsRoot: true,
-					lorebook,
-					spendSteeringIds: oneShotSteering.map((note) => note.id)
-				}
+				commit
 			});
 
 			if (result.finishReason !== 'cancelled') notifySound('reply-done');
@@ -1005,6 +1715,7 @@ class MessageStore {
 			// before the first token as a plain abort (nothing to persist).
 			if (!result.committedMessageId) return;
 
+			if (usedChoice) this.clearGroupChoice();
 			// Teach the per-model token calibration from the provider's real prompt_tokens.
 			tokenCalibration.record(result.model, countMessages(messages, result.model), result.usage.promptTokens);
 
@@ -1023,13 +1734,15 @@ class MessageStore {
 				notifySound('failed');
 				// Same re-read as generateResponse: the scene is the server's to write, so a
 				// break here does not mean none landed.
-				await this.refreshAfterFailure(state.chat.id);
+				if (state) await this.refreshAfterFailure(state.chat.id);
 				toastStore.failed('generate the opening scene', error);
 			}
 		} finally {
-			chatStore.endStream();
+			if (streamOpen) chatStore.endStream();
 			this.abortController = null;
 			this.isProcessing = false;
+			this.stopRequested = false;
+			this.roundProgress = null;
 		}
 	}
 
@@ -1040,10 +1753,61 @@ class MessageStore {
 	 * `/say` passes the line the user already typed. Same insert either way, which is what
 	 * keeps "a turn that asks for no reply" a single recipe.
 	 */
-	async insertDummyMessage(role: 'user' | 'assistant', content = ''): Promise<void> {
+	async insertDummyMessage(
+		role: 'user' | 'assistant',
+		content = '',
+		explicitSpeakerCharacterId?: string
+	): Promise<void> {
 		if (this.warnIfBusy()) return;
 		const state = chatStore.currentChatState;
 		if (!state) throw new Error('No active chat');
+
+		if (isGroupChat(state.chat)) {
+			const expectedLeafId = state.chat.activeLeafId;
+			const expectedGroupRev = state.chat.groupRev ?? 0;
+			const keptChoice = this.groupChoice;
+			let speakerCharacterId: string | undefined;
+			let speakerName: string | null = null;
+			if (role === 'assistant') {
+				const freshChat = await db.getChat(state.chat.id);
+				if (!freshChat || !isGroupChat(freshChat)) throw new Error('This group no longer exists.');
+				const picked = await this.chooseExplicitSpeaker(
+					freshChat,
+					'manual',
+					explicitSpeakerCharacterId
+				);
+				if (!picked.characterId) {
+					if (!picked.cancelled) {
+						toastStore.warning('Choose which character should be credited for this message.');
+					}
+					return;
+				}
+				const member = await this.assertGroupSpeakerReady(freshChat, picked.characterId);
+				speakerCharacterId = member.characterId;
+				speakerName = member.label;
+			}
+			const dummyMessage = this.buildMessageRow({
+				chatId: state.chat.id,
+				parentId: expectedLeafId,
+				role,
+				content,
+				speakerCharacterId,
+				speakerName,
+				siblingIndex: await db.getNextSiblingIndex(state.chat.id, expectedLeafId)
+			});
+			try {
+				await db.appendGroupMessage(dummyMessage, expectedLeafId, expectedGroupRev);
+			} catch (error) {
+				toastStore.failed('insert the message', error);
+				return;
+			}
+			if (dummyMessage.role === 'user') {
+				chatCastStore.setPersonaForChat(state.chat.id, dummyMessage.personaId);
+			}
+			await chatStore.refreshCurrentChat();
+			this.keepChoiceAtLeaf(state.chat.id, keptChoice, dummyMessage.id);
+			return;
+		}
 
 		const dummyMessage = await this.createMessage({
 			chatId: state.chat.id,
@@ -1053,18 +1817,7 @@ class MessageStore {
 			siblingIndex: await db.getNextSiblingIndex(state.chat.id, state.chat.activeLeafId)
 		});
 
-		if (!state.chat.rootMessageId) {
-			await db.updateChat(
-				{
-					id: state.chat.id,
-					rootMessageId: dummyMessage.id,
-					activeLeafId: dummyMessage.id
-				},
-				{ touchUpdatedAt: true }
-			);
-		} else {
-			await db.updateChatActiveLeaf(state.chat.id, dummyMessage.id, { touchUpdatedAt: true });
-		}
+		await this.updateSingleChatPointers(state.chat, dummyMessage.id);
 
 		await chatStore.refreshCurrentChat();
 	}
@@ -1130,6 +1883,8 @@ class MessageStore {
 						? data.personaId
 						: chatPersonaEntry(chatStore.activeChat)?.id ?? null
 					: null,
+			speakerCharacterId: data.speakerCharacterId ?? null,
+			speakerName: data.speakerName ?? null,
 			branchLabel: data.branchLabel ?? null,
 			thinking: data.thinking ?? null,
 			attachments: data.attachments?.length ? data.attachments : null,
@@ -1225,10 +1980,17 @@ class MessageStore {
 		gate: HoldGate,
 		chatId: string,
 		leafId: string,
-		lorebookTrigger: LorebookTrigger
+		lorebookTrigger: LorebookTrigger,
+		speakerCharacterId?: string
 	): Promise<BuiltPrompt | null> {
 		const messages = await chatStore.freshMessages(chatId);
-		return this.prepare(gate, { chatId, chatMessages: findActivePath(messages, leafId), lorebookTrigger });
+		return this.prepare(
+			gate,
+			this.withSpeaker(
+				{ chatId, chatMessages: findActivePath(messages, leafId), lorebookTrigger },
+				speakerCharacterId
+			)
+		);
 	}
 
 	/** A retry's prompt with the reply itself riding as the tail. Read from fresh rows, since the
@@ -1237,17 +1999,24 @@ class MessageStore {
 		chatId: string,
 		replyId: string,
 		parentId: string,
-		note: string
+		note: string,
+		speakerCharacterId?: string
 	): Promise<BuiltPrompt | null> {
 		const messages = await chatStore.freshMessages(chatId);
 		const reply = messages.find((m) => m.id === replyId);
 		if (!reply) throw new Error('That reply no longer exists');
-		return this.prepare('regenerate', {
-			chatId,
-			chatMessages: findActivePath(messages, parentId),
-			rewrite: { message: reply, note },
-			lorebookTrigger: 'swipe'
-		});
+		return this.prepare(
+			'regenerate',
+			this.withSpeaker(
+				{
+					chatId,
+					chatMessages: findActivePath(messages, parentId),
+					rewrite: { message: reply, note },
+					lorebookTrigger: 'swipe'
+				},
+				speakerCharacterId
+			)
+		);
 	}
 }
 

@@ -24,6 +24,10 @@ import { connectionStore } from '$lib/stores/connections.svelte';
 import { personaStore } from '$lib/stores/persona.svelte';
 import { presetService } from '$lib/services/presets.svelte';
 import { llmService } from '$lib/services/llm/provider';
+import { GROUP_DEFAULT_PRESET_ID } from '$lib/config/preset-defaults';
+import { isGroupChat } from './group-plan';
+
+export { GROUP_DEFAULT_PRESET_ID };
 
 export interface PromptTarget {
 	/** The call this prompt rides. Every surface that names the model names this one's, so
@@ -117,10 +121,12 @@ export function chatPresetId(chat: Chat | null): string | null {
 }
 
 /**
- * The preset a story's prompt is built from, by claim: the claimed one while it resolves, else
- * the app's active one. Effective on both branches, so an unsaved draft is what a chat runs
- * either way. Surfaces holding only the id ask here (the memory store's ChatCtx carries the
- * claim the way it carries the persona).
+ * The preset a story's prompt is built from, by claim. A live explicit claim wins; failing
+ * that a group chat gets the bundled group default when it exists, and everything else
+ * falls to the app's active effective preset. Effective on both explicit and default
+ * branches, so an unsaved draft is what a chat runs either way. Surfaces holding only the
+ * id ask here (the memory store's ChatCtx carries the claim the way it carries the
+ * persona). A dead claim stays stored and falls through without rewriting the chat row.
  *
  * A preset is one document, so this answers for all of it at once: the items assembled, the
  * controls the macros expand against, the values those controls hold, the regex rules it
@@ -129,15 +135,25 @@ export function chatPresetId(chat: Chat | null): string | null {
  * nothing on screen saying so. The values live per preset for the same reason, so the id
  * this returns is what every reader of them keys on.
  */
-export function presetForClaim(claimed: string | null): PromptPreset | null {
-	return (
-		(claimed ? presetService.getEffective(claimed) : null) ?? presetService.getActiveEffectivePreset()
-	);
+export function presetForClaim(claimed: string | null, isGroup = false): PromptPreset | null {
+	const explicit = claimed ? presetService.getEffective(claimed) : null;
+	if (explicit) return explicit;
+	if (isGroup) {
+		const groupDefault = presetService.getEffective(GROUP_DEFAULT_PRESET_ID);
+		if (groupDefault) return groupDefault;
+	}
+	return presetService.getActiveEffectivePreset();
 }
 
 /** The preset a reactive surface holding the chat builds against. */
 export function chatPreset(chat: Chat | null): PromptPreset | null {
-	return presetForClaim(chatPresetClaim(chat));
+	return presetForClaim(chatPresetClaim(chat), isGroupChat(chat));
+}
+
+/** What a chat falls back to when it has no live explicit preset claim. Non-group chats
+ *  always keep the app's answer; group chats prefer the bundled group default. */
+export function chatPresetDefault(chat: Chat | null): PromptPreset | null {
+	return presetForClaim(null, isGroupChat(chat));
 }
 
 /**

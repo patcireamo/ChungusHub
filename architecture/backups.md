@@ -30,6 +30,8 @@ Two things guard the parent against a child that never comes back, and both matt
 
 Three triggers, plus the button. **Before a schema upgrade** is the valuable one and the only one whose timing carries weight: `snapshotBeforeUpgrade()` in `index.ts` compares `schemaVersionOnDisk()` (a throwaway read-only connection, so the live handle stays shut) against `LATEST_SCHEMA_VERSION` and runs before `serverDb.open()`. A failure there **stops the boot** rather than upgrading unprotected, because "the backup did not happen" is precisely the sentence nobody reads in a log; the way past it (`CHUNGUS_SKIP_UPGRADE_BACKUP=1`) is printed on screen, so a full disk is an inconvenience rather than a wall. It passes `{ prune: false }`, since pruning reads a setting and reading a setting would open the database. **On a schedule**, described in full below. **Before a restore**, always, so restoring the wrong snapshot is a recoverable mistake.
 
+**Group-chat migration (45 to 46) is additive** ([group-chats.md](group-chats.md)): a format-45 `preUpgrade` snapshot restores to a database the old 1.1.1 build can read. The rollback check restores that snapshot into a separate data folder and never starts an old build against the migrated folder.
+
 ### The schedule
 
 One timer re-deciding from the store each minute rather than re-arming itself, so a changed interval takes effect within the minute and a machine asleep for two days takes one snapshot on waking rather than forty. It stands down entirely while a restore is claimed (see maintenance mode below). Everything else is one rule, and [`schedule.ts`](../server/backup/schedule.ts) is that rule alone, pure and tested the way `retention.ts` is:

@@ -31,6 +31,20 @@ Set the stage by describing the environment, atmosphere, and any NPCs present. G
 
 Begin directly with narrative. No meta-commentary, no markdown formatting, no titles.))`;
 
+/** Group openings need one beat from one selected speaker. The single-chat default asks for
+ *  NPC dialogue and scene staging, so it must never reach a group cast. */
+export const DEFAULT_GROUP_OPENING_SCENE_PROMPT = `((OOC: Shared premise for this group opening scene (not instructions to stage a cast montage): {{idea}}
+
+Write one opening beat anchored immediately in {{char}}, doing or seeing something right now. Use only {{char}}'s dialogue and point of view. Keep the surroundings neutral; do not stage the scene or give dialogue, actions, reactions, or invented states to any other group member or to {{user}}. Stop before anyone else responds.
+
+Begin directly with narrative. No meta-commentary, no markdown formatting, no titles.))`;
+
+/** A template equal to the shipped single-chat default (including an explicit saved copy)
+ *  is default, not a custom group template. */
+function isDefaultOpeningTemplate(template: string): boolean {
+	return template.replace(/\r\n/g, '\n').trim() === DEFAULT_OPENING_SCENE_PROMPT.trim();
+}
+
 const DEFAULT_STEERING_WRAPPER_PROMPT = `[Guidance: {{steering}}]`;
 
 const DEFAULT_SPELLCHECK_PROMPT = `Correct the spelling, grammar, punctuation, and awkward phrasing in the draft below. Preserve its meaning, tone, voice, formatting, and markdown exactly. Do not add, remove, or rewrite content beyond what correctness requires. Reply with only the corrected text.
@@ -209,6 +223,15 @@ class FeaturePromptsStore {
 	/** The effective template for a feature: the user's override or the shipped default. */
 	promptFor(key: FeaturePromptKey): string {
 		return this.state.overrides[key] ?? FEATURE_PROMPT_DEFAULTS[key];
+	}
+
+	/** Effective opening-scene template for a group or single chat. A group replaces the
+	 *  single-chat default at read time (even when saved explicitly as an override), keeps
+	 *  custom user templates untouched, and never rewrites settings. */
+	openingScenePromptFor(isGroup: boolean): string {
+		const template = this.promptFor('openingScene');
+		if (!isGroup) return template;
+		return isDefaultOpeningTemplate(template) ? DEFAULT_GROUP_OPENING_SCENE_PROMPT : template;
 	}
 
 	/** Whether the user has edited this feature's template away from its shipped default. */

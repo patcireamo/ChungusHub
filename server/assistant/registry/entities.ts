@@ -193,7 +193,9 @@ function flattenMessage(raw: RawMessage): EntityFlat {
 			personaId: raw.personaId ?? null,
 			role: raw.role,
 			chatId: raw.chatId,
-			parentId: raw.parentId ?? null
+			parentId: raw.parentId ?? null,
+			speakerCharacterId: raw.speakerCharacterId ?? null,
+			speakerName: raw.speakerName ?? null
 		},
 		title: `${raw.role} message`
 	};
@@ -202,7 +204,7 @@ function flattenMessage(raw: RawMessage): EntityFlat {
 const messageEntity: EntityDef = {
 	kind: 'message',
 	describe: 'A single roleplay turn inside a chat.',
-	note: 'Edits overwrite the message in place (no branching). `personaId` is the persona a user message was sent with, locked at send time. Rebind it to attribute orphaned ("You") messages to a persona.',
+	note: 'Edits overwrite the message in place (no branching). `personaId` is the persona a user message was sent with, locked at send time. Rebind it to attribute orphaned ("You") messages to a persona. In a group chat each assistant message also carries `speakerCharacterId` and `speakerName` (the group label it was written under); they are read-only history, not editable attribution.',
 	addressable: true,
 	ops: { create: false, edit: true, delete: true, bulk: true },
 	scope: 'messages',
@@ -210,6 +212,8 @@ const messageEntity: EntityDef = {
 		{ key: 'content', label: 'Content', describe: 'The message text.', type: 'text', editable: true, searchable: true, summary: true },
 		{ key: 'personaId', label: 'Persona id', describe: 'Id of the persona this user message is attributed to; null means unattributed ("You").', type: 'string', editable: true, summary: true },
 		{ key: 'role', label: 'Role', describe: 'Who sent it: user, assistant, or system. Read-only.', type: 'enum', enumValues: ['user', 'assistant', 'system'], editable: false, summary: true },
+		{ key: 'speakerCharacterId', label: 'Speaker character id', describe: 'Group chats: id of the cast member that wrote this assistant message; null on user/system turns and single-character chats. Read-only.', type: 'string', editable: false, summary: true },
+		{ key: 'speakerName', label: 'Speaker name', describe: 'Group chats: the member label this assistant message was written under; null when not in a group. Read-only.', type: 'string', editable: false, summary: true },
 		{ key: 'chatId', label: 'Chat id', describe: 'The chat this message belongs to. Read-only.', type: 'string', editable: false },
 		{ key: 'parentId', label: 'Parent id', describe: 'The message it replies to. Read-only.', type: 'string', editable: false }
 	],
@@ -406,12 +410,14 @@ const skillEntity: EntityDef = {
 
 const chatEntity: EntityDef = {
 	kind: 'chat',
-	describe: 'A roleplay conversation bound to exactly one character; the active persona is global.',
-	note: 'Read with read_chat_context (character + persona + linked lorebooks) and read_chat_messages (the turns); search across all chats with search_chats.',
+	describe: 'A roleplay conversation: either a single-character chat bound to one character, or a group chat with an ordered cast of characters. The active persona is global.',
+	note: 'Read with read_chat_context (the cast: one bound character, or the group members in full, plus personas and linked lorebooks) and read_chat_messages (the turns, with group assistant rows carrying speakerCharacterId/speakerName); search across all chats with search_chats. When an action needs ONE character in a group, pass an explicit characterId or ask the user which member they mean.',
 	addressable: false,
 	fields: [
 		{ key: 'title', label: 'Title', describe: 'Chat name.', type: 'string', editable: false, summary: true },
-		{ key: 'characterId', label: 'Character id', describe: 'The library character this chat is bound to.', type: 'string', editable: false }
+		{ key: 'characterId', label: 'Character id', describe: 'The library character a single-character chat is bound to; null on group chats.', type: 'string', editable: false },
+		{ key: 'groupMode', label: 'Group mode', describe: 'Group chats: rotate or manual; null on single-character chats.', type: 'enum', enumValues: ['rotate', 'manual'], editable: false },
+		{ key: 'groupMembers', label: 'Group members', describe: 'Group chats: ordered cast; each member carries characterId, characterVersionId, position, muted and its group label.', type: 'text', editable: false }
 	]
 };
 

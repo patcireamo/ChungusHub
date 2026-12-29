@@ -1267,7 +1267,12 @@ function renderChatPointer(chatId: string): { line: string; label: string } | nu
 	const chat = serverDb.getChat(chatId) as RawChat | null;
 	if (!chat) return null;
 	const details: string[] = [];
-	if (chat.characterId) {
+	if (chat.groupMode) {
+		const members = (chat.groupMembers ?? [])
+			.map((m) => `${m.label}${m.muted ? ' (muted)' : ''} (id: ${m.characterId})`)
+			.join(', ');
+		details.push(`group (${chat.groupMode}): ${members || 'no members'}`);
+	} else if (chat.characterId) {
 		const character = serverDb.getLibraryEntry(chat.characterId) as RawLibraryEntry | null;
 		if (character) details.push(`character: ${character.identity.name} (id: ${chat.characterId})`);
 	}

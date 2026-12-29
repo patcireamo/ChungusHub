@@ -25,6 +25,8 @@
 		isStreaming?: boolean;
 		streamingContent?: string;
 		streamingThinking?: string;
+		streamingSpeakerCharacterId?: string | null;
+		streamingSpeakerName?: string | null;
 		/** Set while a continue streams into an existing turn: that bubble renders the
 		 *  live tail and the streaming-indicator bubble stays out of the list. */
 		continuingMessageId?: string | null;
@@ -48,6 +50,8 @@
 		isStreaming = false,
 		streamingContent = '',
 		streamingThinking = '',
+		streamingSpeakerCharacterId = null,
+		streamingSpeakerName = null,
 		continuingMessageId = null,
 		openingSceneStream = false,
 		scrollEl = $bindable(),
@@ -646,18 +650,23 @@
 		     writes: leaving the path up would read as a reply to the turns above it. This is
 		     also what gives an opening a visible stream and a reachable Stop at last. -->
 		<div class="message-list-content">
-			<StreamingIndicator content={streamingContent} thinking={streamingThinking} />
+			<StreamingIndicator
+				content={streamingContent}
+				thinking={streamingThinking}
+				speakerCharacterId={streamingSpeakerCharacterId}
+				speakerName={streamingSpeakerName}
+			/>
 		</div>
-	{:else if messages.length === 0}
+	{:else if messages.length === 0 && !isStreaming}
 		<div class="message-empty-wrap">
 			<div class="message-empty-card card-elevated">
 				<div class="message-empty-icon">
 					<Icon name="bookOpen" class="w-8 h-8 text-accent" strokeWidth={1.5} />
 				</div>
-				<h3 class="message-empty-title">Begin your story</h3>
+				<h3 class="message-empty-title">Write the first message</h3>
 				<p class="message-empty-copy">
 					{#if featurePromptsStore.openingSceneEnabled}
-						Write your first action or let the AI set the scene
+						Write your first action or start with an opening scene
 					{:else}
 						Write your first action to begin
 					{/if}
@@ -671,7 +680,7 @@
 						disabled={messageStore.isStreaming}
 					>
 						<Icon name="bookOpen" class="w-4 h-4" />
-						Generate an opening scene
+						Opening scene
 					</Button>
 				{/if}
 			</div>
@@ -726,7 +735,12 @@
 					/>
 			{/each}
 			{#if isStreaming && !continuingMessageId}
-				<StreamingIndicator content={streamingContent} thinking={streamingThinking} />
+				<StreamingIndicator
+					content={streamingContent}
+					thinking={streamingThinking}
+					speakerCharacterId={streamingSpeakerCharacterId}
+					speakerName={streamingSpeakerName}
+				/>
 			{/if}
 		</div>
 	{/if}

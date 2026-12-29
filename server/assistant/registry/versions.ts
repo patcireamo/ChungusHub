@@ -53,11 +53,17 @@ export function versionSummary(entryId: string): Record<string, unknown> {
 	};
 }
 
-/** Chats pinned to a version: deleting one that chats depend on is refused. */
+/** Single chats and group memberships pinned to a version: deleting one that chats depend
+ *  on is refused. A group member is as much a binding as a single-chat pin. */
 function pinnedChatCount(entryId: string, versionId: string): number {
-	return (serverDb.getAllChats() as RawChat[]).filter(
-		(c) => c.characterId === entryId && c.characterVersionId === versionId
-	).length;
+	let count = 0;
+	for (const chat of serverDb.getAllChats() as RawChat[]) {
+		if (chat.characterId === entryId && chat.characterVersionId === versionId) count += 1;
+		for (const member of chat.groupMembers ?? []) {
+			if (member.characterId === entryId && member.characterVersionId === versionId) count += 1;
+		}
+	}
+	return count;
 }
 
 export const readCharacterVersions: Capability = {
@@ -117,7 +123,7 @@ const VERSION_ACTIONS = ['switch', 'create', 'rename', 'delete'] as const;
 export const manageCharacterVersions: Capability = {
 	name: 'manage_character_versions',
 	summary:
-		'Change a character\'s named variants, with ids from read_character_versions. `switch` makes a variant the live card (existing chats keep the variant they were pinned to). `create` forks the current live data into a new named variant and makes it active. The FIRST fork also snapshots the current card as an "Original" and pins every existing chat of the character to it. `delete` removes a variant permanently, and is refused while any chat is pinned to it or if it is the only one.',
+		'Change a character\'s named variants, with ids from read_character_versions. `switch` makes a variant the live card (existing chats keep the variant they were pinned to). `create` forks the current live data into a new named variant and makes it active. The FIRST fork also snapshots the current card as an "Original" and pins every existing chat and group membership of the character to it. `delete` removes a variant permanently, and is refused while any chat or group member is pinned to it or if it is the only one.',
 	risk: 'write',
 	// `delete` here is as permanent as any other delete, and the other three actions are not:
 	// only the arguments say which one this call is, so the preview decides rather than the
@@ -170,7 +176,7 @@ export const manageCharacterVersions: Capability = {
 					versionId: version.id,
 					name,
 					active: true,
-					...(pinnedChats ? { note: 'This character had no versions: the previous state was saved as "Original" and every existing chat pinned to it.' } : {}),
+					...(pinnedChats ? { note: 'This character had no versions: the previous state was saved as "Original" and every existing chat and group membership pinned to it.' } : {}),
 					...stampState(['character', entry.id])
 				}
 			);
@@ -209,7 +215,7 @@ export const manageCharacterVersions: Capability = {
 		// delete
 		const pinned = pinnedChatCount(entry.id, version.id);
 		if (pinned > 0) {
-			throw new ToolError(`${pinned} chat${pinned === 1 ? ' is' : 's are'} pinned to "${version.name}". Repin ${pinned === 1 ? 'it' : 'them'} before deleting this version.`);
+			throw new ToolError(`${pinned} chat${pinned === 1 ? ' or group membership is' : 's or group memberships are'} pinned to "${version.name}". Repin ${pinned === 1 ? 'it' : 'them'} before deleting this version.`);
 		}
 		const wasActive = entry.activeVersionId === version.id;
 		serverDb.inTransaction(() => {

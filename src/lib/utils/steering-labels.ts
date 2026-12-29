@@ -13,7 +13,53 @@
  */
 import { chatStore } from '$lib/stores/chat.svelte';
 import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
+import { orderedGroupMembers } from '$lib/utils/group-plan';
+import type { PortraitFocus } from '$lib/utils/portrait-focus';
+import type { Chat } from '$lib/types/chat';
 import type { SteeringNote, SteeringScope, SteeringTarget } from '$lib/types/steering';
+
+export interface SteeringMemberChoice {
+	id: string;
+	/** The group's stable member label, not the library card's latest name. */
+	label: string;
+	characterVersionId: string | null;
+	imageUrl: string | null;
+	portraitFocus: PortraitFocus | undefined;
+}
+
+/** Ordered group members with their stable labels and portraits, including muted ones. */
+export function steeringGroupMembers(
+	chat: Pick<Chat, 'groupMembers'> | null | undefined
+): SteeringMemberChoice[] {
+	return orderedGroupMembers(chat).map((member) => {
+		const entry = characterLibraryStore.entries.find(
+			(candidate) => candidate.id === member.characterId && candidate.type === 'character'
+		);
+		return {
+			id: member.characterId,
+			label: member.label.trim() || entry?.identity.name?.trim() || 'Unnamed character',
+			characterVersionId: member.characterVersionId,
+			imageUrl: entry?.identity.imageUrl ?? null,
+			portraitFocus: entry?.identity.portraitFocus
+		};
+	});
+}
+
+/** The character a note itself belongs to (version notes resolve through their version row). */
+export function noteBoundMemberId(note: SteeringNote): string | null {
+	if (note.scope === 'character') return note.scopeId;
+	if (note.scope === 'version' && note.scopeId) {
+		return characterLibraryStore.getVersion(note.scopeId)?.entryId ?? null;
+	}
+	return null;
+}
+
+/** Stable group member label for binding labels without a full choice list. */
+export interface SteeringLabelMember {
+	id: string;
+	label: string;
+	characterVersionId?: string | null;
+}
 
 /** One option in a note's scope picker. `available` false = there is nothing here to
  *  bind to (no character, no version pin, no chat); the option is shown disabled rather
@@ -88,15 +134,18 @@ export function scopeIdFor(scope: SteeringScope, target: SteeringTarget): string
 }
 
 /** What a note is bound to RIGHT NOW, named from its own scopeId rather than from the
- *  open chat, so a note belonging to another character never borrows this one's name. */
-export function bindingLabel(note: SteeringNote): string {
+ *  open chat. In a group, a matching member's stable label beats the library card name. */
+export function bindingLabel(
+	note: Pick<SteeringNote, 'scope' | 'scopeId'>,
+	members?: readonly SteeringLabelMember[]
+): string {
 	switch (note.scope) {
 		case 'global':
 			return 'Global';
 		case 'character':
-			return note.scopeId ? characterName(note.scopeId) : 'Unbound character';
+			return note.scopeId ? characterName(note.scopeId, members) : 'Unbound character';
 		case 'version':
-			return note.scopeId ? versionName(note.scopeId) : 'Unbound version';
+			return note.scopeId ? versionName(note.scopeId, members) : 'Unbound version';
 		case 'chat':
 			return note.scopeId ? chatTitle(note.scopeId) : 'Unbound chat';
 	}
@@ -109,16 +158,22 @@ export function bindingIsForeign(note: SteeringNote, target: SteeringTarget): bo
 	return note.scopeId !== scopeIdFor(note.scope, target);
 }
 
-function characterName(id: string): string {
+function characterName(id: string, members?: readonly SteeringLabelMember[]): string {
+	const stable = members?.find((member) => member.id === id)?.label.trim();
+	if (stable) return stable;
 	const entry = characterLibraryStore.entries.find((e) => e.id === id && e.type === 'character');
 	return entry?.identity.name?.trim() || (entry ? 'Unnamed character' : 'Deleted character');
 }
 
-function versionName(id: string): string {
+function versionName(id: string, members?: readonly SteeringLabelMember[]): string {
 	const version = characterLibraryStore.getVersion(id);
-	if (!version) return 'Deleted version';
+	if (!version) {
+		const boundOwner = members?.find((member) => member.characterVersionId === id)?.label.trim();
+		return boundOwner ? `${boundOwner} · Deleted version` : 'Deleted version';
+	}
 	const owner = characterLibraryStore.entries.find((e) => e.id === version.entryId);
-	const ownerName = owner?.identity.name?.trim();
+	const stableOwner = members?.find((member) => member.id === version.entryId)?.label.trim();
+	const ownerName = stableOwner || owner?.identity.name?.trim();
 	return ownerName ? `${ownerName} · ${versionLabel(id)}` : versionLabel(id);
 }
 

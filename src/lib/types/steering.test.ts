@@ -15,8 +15,10 @@ import {
 	noteLabel,
 	resolvePlacement,
 	resolveSteeringForPrompt,
+	scopedSteeringNotesForChat,
 	sortSteeringNotes,
 	steeringScanText,
+	steeringTargetForChat,
 	type SteeringDefaults,
 	type SteeringNote,
 	type SteeringScope,
@@ -232,6 +234,111 @@ describe('createSteeringNote', () => {
 		const a = createSteeringNote({ text: 'a', scope: 'global', scopeId: null });
 		const b = createSteeringNote({ text: 'b', scope: 'global', scopeId: null });
 		expect(a.id).not.toBe(b.id);
+	});
+});
+
+describe('steeringTargetForChat with a group speaker', () => {
+	const group = {
+		id: 'group-1',
+		characterId: null,
+		characterVersionId: null,
+		groupMembers: [
+			{ characterId: 'lila', characterVersionId: 'lila-v2' },
+			{ characterId: 'elara', characterVersionId: null }
+		]
+	};
+
+	test('resolves the active group member and its bound version', () => {
+		expect(steeringTargetForChat(group, 'lila')).toEqual({
+			chatId: 'group-1',
+			characterId: 'lila',
+			characterVersionId: 'lila-v2'
+		});
+		expect(steeringTargetForChat(group, 'elara')).toEqual({
+			chatId: 'group-1',
+			characterId: 'elara',
+			characterVersionId: null
+		});
+	});
+
+	test('the single-chat columns still answer when no speaker is passed', () => {
+		expect(
+			steeringTargetForChat({
+				id: 'chat-1',
+				characterId: 'char-1',
+				characterVersionId: 'ver-2'
+			})
+		).toEqual(TARGET);
+		expect(steeringTargetForChat(group)).toEqual({
+			chatId: 'group-1',
+			characterId: null,
+			characterVersionId: null
+		});
+	});
+});
+
+describe('scopedSteeringNotesForChat', () => {
+	const group = {
+		id: 'group-1',
+		characterId: null,
+		characterVersionId: null,
+		groupMode: 'rotate' as const,
+		groupMembers: [
+			{ characterId: 'lila', characterVersionId: 'lila-v2' },
+			{ characterId: 'elara', characterVersionId: null }
+		]
+	};
+	const notes = [
+		note({ id: 'chat-here', scope: 'chat', scopeId: 'group-1', createdAt: 6 }),
+		note({ id: 'lila-v2-note', scope: 'version', scopeId: 'lila-v2', createdAt: 5 }),
+		note({ id: 'elara-char', scope: 'character', scopeId: 'elara', createdAt: 4, enabled: false }),
+		note({ id: 'lila-char', scope: 'character', scopeId: 'lila', createdAt: 3 }),
+		note({ id: 'global', scope: 'global', createdAt: 1 }),
+		note({ id: 'global', scope: 'global', createdAt: 1 }),
+		note({ id: 'chat-other', scope: 'chat', scopeId: 'chat-2' }),
+		note({ id: 'other-char', scope: 'character', scopeId: 'applejack' }),
+		note({ id: 'lila-v1-note', scope: 'version', scopeId: 'lila-v1' }),
+		note({ id: 'other-version', scope: 'version', scopeId: 'applejack-v1' })
+	];
+
+	test('combines global, current chat, every member character and bound version notes once', () => {
+		expect(scopedSteeringNotesForChat(notes, group).map((n) => n.id)).toEqual([
+			'global',
+			'lila-char',
+			'elara-char',
+			'lila-v2-note',
+			'chat-here'
+		]);
+	});
+
+	test('keeps single-chat resolution unchanged', () => {
+		const single = {
+			id: 'chat-1',
+			characterId: 'char-1',
+			characterVersionId: 'ver-2'
+		};
+		const singleNotes = [
+			note({ id: 'global', scope: 'global' }),
+			note({ id: 'char', scope: 'character', scopeId: 'char-1' }),
+			note({ id: 'ver', scope: 'version', scopeId: 'ver-2' }),
+			note({ id: 'chat', scope: 'chat', scopeId: 'chat-1' }),
+			note({ id: 'other', scope: 'character', scopeId: 'char-2' })
+		];
+		expect(scopedSteeringNotesForChat(singleNotes, single).map((n) => n.id)).toEqual([
+			'global',
+			'char',
+			'ver',
+			'chat'
+		]);
+	});
+
+	test('no chat shows only global notes', () => {
+		expect(
+			scopedSteeringNotesForChat(
+				[note({ id: 'global', scope: 'global' }), note({ id: 'chat', scope: 'chat', scopeId: 'x' })],
+				null
+			).map((n) => n.id)
+		).toEqual(['global']);
 	});
 });
 

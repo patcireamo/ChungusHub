@@ -3,7 +3,9 @@
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import { focusTrap } from '$lib/actions/focusTrap';
 	import { chatStore } from '$lib/stores/chat.svelte';
+	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
 	import { findActivePath } from '$lib/utils/message-tree';
+	import { groupMemberById, isGroupChat } from '$lib/utils/group-plan';
 	import { richDiff, type DiffLine } from '$lib/utils/diff';
 	import { branchColorHex } from '$lib/utils/branch-labels';
 	import type { Message } from '$lib/types/chat';
@@ -79,7 +81,23 @@
 	}
 
 	function roleLabel(m: Message): string {
-		return m.role === 'user' ? 'You' : m.role === 'assistant' ? 'Story' : 'System';
+		if (m.role === 'user') return 'You';
+		if (m.role === 'assistant') {
+			const chat = chatStore.currentChatState?.chat ?? null;
+			if (!isGroupChat(chat)) return 'Story';
+			const cid = m.speakerCharacterId ?? null;
+			const member = groupMemberById(chat, cid);
+			const entry = cid
+				? characterLibraryStore.entries.find((e) => e.id === cid && e.type === 'character')
+				: null;
+			return (
+				m.speakerName?.trim() ||
+				member?.label?.trim() ||
+				entry?.identity.name?.trim() ||
+				'Assistant'
+			);
+		}
+		return 'System';
 	}
 
 	function handleKeydown(e: KeyboardEvent) {

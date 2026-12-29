@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'bun:test';
-import { convertSillyTavernChat, readChatCharacterName } from './sillyTavernChatImport';
+import {
+	convertSillyTavernChat,
+	detectSillyTavernGroupChat,
+	readChatCharacterName
+} from './sillyTavernChatImport';
 
 // A trimmed but faithful slice of a real SillyTavern chat export: metadata header,
 // a greeting (single swipe), a user turn, then an assistant turn with two swipes
@@ -239,6 +243,50 @@ describe('convertSillyTavernChat: hidden/ghosted messages', () => {
 		// The chain stays intact through the hidden turns.
 		expect(user.parentId).toBe(greeting.id);
 		expect(reply.parentId).toBe(user.id);
+	});
+});
+
+describe('group transcripts are detected and refused by single-character import', () => {
+	const header = JSON.stringify({ chat_metadata: {}, character_name: 'Lila' });
+	const message = (name: string, isUser = false, mes = 'hi') =>
+		JSON.stringify({ name, is_user: isUser, mes, swipes: [mes], swipe_id: 0 });
+
+	it('detects more than one non-user speaker', () => {
+		const lines = [header, message('Lila'), message('Tom', true), message('Elara')];
+		const detected = detectSillyTavernGroupChat(lines);
+		expect(detected.isGroup).toBe(true);
+		expect(detected.reason).toBe('speakers');
+		expect(detected.speakers).toEqual(['Lila', 'Elara']);
+		expect(() => convertSillyTavernChat(lines, { chatId: 'c', baseTime: 0 })).toThrow(/group chat/i);
+	});
+
+	it('detects a group marker in the header even before several speakers appear', () => {
+		const lines = [JSON.stringify({ chat_metadata: { group_id: 'g1' } }), message('Lila')];
+		expect(detectSillyTavernGroupChat(lines)).toMatchObject({ isGroup: true, reason: 'header' });
+		expect(() => convertSillyTavernChat(lines, { chatId: 'c', baseTime: 0 })).toThrow(/group chat/i);
+	});
+
+	it('keeps one-card transcripts working when the same speaker repeats in different casing', () => {
+		const lines = [header, message('Lila'), message('lila'), message('Tom', true, 'hello')];
+		expect(detectSillyTavernGroupChat(lines)).toMatchObject({ isGroup: false, reason: null });
+		const result = convertSillyTavernChat(lines, { chatId: 'c', baseTime: 0 });
+		expect(result.messages).toHaveLength(3);
+	});
+
+	it('ignores is_system turns with other names instead of raising a group false alarm', () => {
+		const lines = [
+			header,
+			JSON.stringify({ name: 'Narrator', is_user: false, is_system: true, mes: 'The scene opens.' }),
+			message('Lila'),
+			message('Tom', true, 'hello')
+		];
+		expect(detectSillyTavernGroupChat(lines)).toEqual({
+			isGroup: false,
+			speakers: ['Lila'],
+			reason: null
+		});
+		const result = convertSillyTavernChat(lines, { chatId: 'c', baseTime: 0 }, () => `id-${Math.random()}`);
+		expect(result.messages.map((m) => m.role)).toEqual(['assistant', 'assistant', 'user']);
 	});
 });
 

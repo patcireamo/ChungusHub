@@ -72,6 +72,18 @@ mock.module('$lib/services/database', () => ({
 		insertChat: async (chat: Record<string, unknown>) => {
 			server.chats.set(chat.id as string, copy(chat));
 		},
+		insertGroupChat: async (chat: Record<string, unknown>, characterIds: string[]) => {
+			const row = copy(chat);
+			row.groupRev = 0;
+			row.groupMembers = characterIds.map((characterId, position) => ({
+				characterId,
+				characterVersionId: null,
+				position,
+				muted: false,
+				label: characterId
+			}));
+			server.chats.set(chat.id as string, row);
+		},
 		importChat: async (chat: Record<string, unknown>, messages: Record<string, unknown>[]) => {
 			server.chats.set(chat.id as string, copy(chat));
 			for (const message of messages) server.messages.push(copy(message));
@@ -142,7 +154,17 @@ mock.module('$lib/services/transport', () => ({
 	llmStatus: async () => [],
 	stopGeneration: () => {},
 	getClientId: () => 'test-client',
-	apiGet: async () => ({ presets: [], drafts: [] }),
+	apiGet: async () => ({
+		presets: [
+			{
+				id: 'standard_chungus_group',
+				name: 'Standard Chungus Group',
+				items: [],
+				controls: []
+			}
+		],
+		drafts: []
+	}),
 	apiSend: async () => ({})
 }));
 
@@ -181,6 +203,7 @@ const APP_CONNECTION = 'conn-app';
 const OWN_CONNECTION = 'conn-own';
 const APP_PRESET = 'app-preset';
 const OWN_PRESET = 'own-preset';
+const GROUP_PRESET = 'standard_chungus_group';
 
 function connectionRow(id: string, model: string, contextSize: number) {
 	return {
@@ -250,13 +273,17 @@ async function reset(): Promise<void> {
 
 	// The service is one process-wide singleton, so the app's preset is put back before
 	// anything else goes: deleting the ACTIVE preset mints a replacement, and a case would
-	// then start against a preset no test wrote.
+	// then start against a preset no test wrote. The bundled group default stays present so
+	// single-chat cases prove it never leaks into their fallback.
+	if (!presetService.getEffective(GROUP_PRESET)) await presetService.restoreDefaults();
 	for (const id of [APP_PRESET, OWN_PRESET]) {
 		if (!presetService.getEffective(id)) await presetService.createPreset(id);
 	}
 	await presetService.activatePreset(APP_PRESET);
 	for (const preset of presetService.getAllPresets()) {
-		if (preset.id !== APP_PRESET && preset.id !== OWN_PRESET) await presetService.deletePreset(preset.id);
+		if (preset.id !== APP_PRESET && preset.id !== OWN_PRESET && preset.id !== GROUP_PRESET) {
+			await presetService.deletePreset(preset.id);
+		}
 	}
 }
 
@@ -631,6 +658,77 @@ describe('a claim outlives the thing it names', () => {
 		expect(chatPersonaEntry(asChat(chatId))?.id).toBe(otherPersonaId);
 		expect(chatConnectionId(asChat(chatId))).toBe(OWN_CONNECTION);
 		expect(chatPreset(asChat(chatId))?.id).toBe(OWN_PRESET);
+	});
+});
+
+describe('the bundled group preset default', () => {
+	test('an existing unpinned group resolves to the group preset without rewriting its row or settings', async () => {
+		const lila = await character();
+		const elara = await character();
+		const chatId = await chatStore.createGroupChat({
+			characterIds: [lila, elara],
+			personaId: appPersonaId
+		});
+		const rowBefore = stored(chatId);
+		expect(claims(chatId).preset).toBeNull();
+		expect(chatPresetClaim(asChat(chatId))).toBeNull();
+		expect(chatPreset(asChat(chatId))?.id).toBe(GROUP_PRESET);
+		expect(stored(chatId)).toEqual(rowBefore);
+		expect(claims(chatId).preset).toBeNull();
+	});
+
+	test('an old group blob without a preset claim still resolves to the group preset unchanged', () => {
+		const oldBlob = JSON.stringify({ steeringHistory: ['Old.'] });
+		const row = {
+			id: 'old-group',
+			title: 'Old group',
+			createdAt: clock,
+			updatedAt: clock,
+			rootMessageId: null,
+			activeLeafId: null,
+			canonLeafId: null,
+			settings: null,
+			characterId: null,
+			characterVersionId: null,
+			isFavorite: false,
+			featureState: oldBlob,
+			groupMode: 'rotate',
+			groupRev: 1,
+			groupMembers: []
+		};
+		server.chats.set(row.id, row);
+		expect(chatPreset(asChat(row.id))?.id).toBe(GROUP_PRESET);
+		expect(chatPresetClaim(asChat(row.id))).toBeNull();
+		expect(stored(row.id).featureState).toBe(oldBlob);
+	});
+
+	test('an explicit group override wins and a dead claim falls back to the group default until restored', async () => {
+		const lila = await character();
+		const elara = await character();
+		const chatId = await chatStore.createGroupChat({
+			characterIds: [lila, elara],
+			personaId: appPersonaId
+		});
+		await chatStore.updateChatFeatureState(chatId, { preset: OWN_PRESET });
+
+		expect(chatPresetClaim(asChat(chatId))).toBe(OWN_PRESET);
+		expect(chatPreset(asChat(chatId))?.id).toBe(OWN_PRESET);
+
+		await presetService.deletePreset(OWN_PRESET);
+		expect(chatPresetClaim(asChat(chatId))).toBe(OWN_PRESET);
+		expect(chatPresetId(asChat(chatId))).toBeNull();
+		expect(chatPreset(asChat(chatId))?.id).toBe(GROUP_PRESET);
+		expect(claims(chatId).preset).toBe(OWN_PRESET);
+
+		await presetService.createPreset(OWN_PRESET);
+		expect(chatPreset(asChat(chatId))?.id).toBe(OWN_PRESET);
+	});
+
+	test('single chats keep the app preset while the group default exists', async () => {
+		const lila = await character();
+		const chatId = await chatStore.createChat({ characterId: lila });
+		expect(chatPresetClaim(asChat(chatId))).toBeNull();
+		expect(chatPreset(asChat(chatId))?.id).toBe(APP_PRESET);
 	});
 });
 

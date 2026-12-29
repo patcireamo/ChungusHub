@@ -15,7 +15,8 @@
 	import { memoryStore } from '$lib/memory/store.svelte';
 	import { themeStore } from '$lib/stores/theme.svelte';
 	import { formatMessageTime, relativeClock } from '$lib/utils/time-format.svelte';
-	import { expandSelfRefs } from '$lib/macros';
+	import { buildDisplayMacroContext, expandDisplayMessage } from '$lib/utils/display-self-refs';
+	import { groupMemberById, isGroupChat } from '$lib/utils/group-plan';
 	import { layoutStoryTree, type StoryMapNode } from '$lib/utils/story-map-layout';
 	import { findDeepestLeafFromNode } from '$lib/utils/message-tree';
 	import { branchColorHex } from '$lib/utils/branch-labels';
@@ -92,23 +93,58 @@
 	let archivedIds = $derived(memoryStore.archivedMessageIds);
 
 	// {{char}}/{{user}} resolve live for every preview surface, same as the chat renders
-	// them (coupling #6 in architecture/chat-sessions.md). Rows stay raw.
+	// them (coupling #6 in architecture/chat-sessions.md). Rows stay raw; in a group each
+	// turn uses its recorded speaker label and user turns use the group title.
 	let selfRefChar = $derived(
-		characterLibraryStore.entries.find((e) => e.id === chat?.characterId)?.identity.name || 'Story'
+		characterLibraryStore.entries.find(
+			(e) => e.id === chat?.characterId && e.type === 'character'
+		)?.identity.name || 'Story'
 	);
 	let selfRefUser = $derived(openChatSetup.persona?.identity.name || 'You');
 
-	function roleLabel(role: StoryMapNode['role']): string {
-		return role === 'user' ? 'You' : role === 'assistant' ? selfRefChar : 'System';
+	function roleLabel(
+		node: Pick<StoryMapNode, 'role' | 'speakerName' | 'speakerCharacterId'>
+	): string {
+		if (node.role === 'user') return 'You';
+		if (node.role === 'assistant') {
+			if (!isGroupChat(chat)) return selfRefChar;
+			const cid = node.speakerCharacterId ?? null;
+			const member = groupMemberById(chat, cid);
+			const entry = cid
+				? characterLibraryStore.entries.find((e) => e.id === cid && e.type === 'character')
+				: null;
+			return (
+				node.speakerName?.trim() ||
+				member?.label?.trim() ||
+				entry?.identity.name?.trim() ||
+				'Assistant'
+			);
+		}
+		return 'System';
 	}
 
-	function expandText(text: string, cap: number): string {
-		const t = expandSelfRefs(text, selfRefChar, selfRefUser);
+	function nodeContext(node: StoryMapNode) {
+		return buildDisplayMacroContext({
+			chat,
+			personaName: selfRefUser,
+			characterName: selfRefChar,
+			speakerCharacterId: node.speakerCharacterId,
+			speakerName: node.speakerName
+		});
+	}
+
+	function expandedNodeText(node: StoryMapNode): string {
+		return expandDisplayMessage(node.content, { role: node.role, speakerName: node.speakerName ?? null }, nodeContext(node));
+	}
+
+	function expandText(node: StoryMapNode, cap: number): string {
+		const t = expandedNodeText(node);
 		return t.length > cap ? t.slice(0, cap) + '…' : t || '(empty)';
 	}
 
-	function hoverSnippet(text: string, cap: number): string {
-		return expandText(text.replace(/\s+/g, ' ').trim(), cap);
+	function hoverSnippet(node: StoryMapNode, cap: number): string {
+		const raw = expandedNodeText(node).replace(/\s+/g, ' ').trim();
+		return raw.length > cap ? raw.slice(0, cap) + '…' : raw || '(empty)';
 	}
 
 	// Times here obey the same Message Details settings the transcript obeys, through the one
@@ -648,7 +684,8 @@
 		if (!q) return [];
 		return graph.nodes.filter(
 			(n) =>
-				expandSelfRefs(n.content, selfRefChar, selfRefUser).toLowerCase().includes(q) ||
+				expandedNodeText(n).toLowerCase().includes(q) ||
+				roleLabel(n).toLowerCase().includes(q) ||
 				(n.label?.name.toLowerCase().includes(q) ?? false)
 		);
 	});
@@ -818,7 +855,7 @@
 
 	// ===== SVG helpers =====
 	function nodeAria(n: StoryMapNode): string {
-		const parts = [`${roleLabel(n.role)} turn ${n.depth + 1}`];
+		const parts = [`${roleLabel(n)} turn ${n.depth + 1}`];
 		if (n.label) parts.push(`branch "${n.label.name}"`);
 		if (n.siblingCount > 1) parts.push(`variant ${n.siblingIndex + 1} of ${n.siblingCount}`);
 		if (n.isForkPoint) parts.push(`${n.childCount} branches below`);
@@ -1146,7 +1183,7 @@
 					<div class="map-hovercard surface-float" style="left: {hover.x}px; top: {hover.y}px;" aria-hidden="true">
 						<div class="hc-head">
 							<span class="hc-dot hc-dot--{hn.role}"></span>
-							<span class="hc-role">{roleLabel(hn.role)}</span>
+							<span class="hc-role">{roleLabel(hn)}</span>
 							<span class="hc-turn">Turn {hn.depth + 1}</span>
 							<span class="hc-time">{fmtTime(hn.createdAt)}</span>
 						</div>
@@ -1155,7 +1192,7 @@
 								<span class="hc-label-dot"></span>{hn.label.name}
 							</span>
 						{/if}
-						<p class="hc-preview">{hoverSnippet(hn.content, 240)}</p>
+						<p class="hc-preview">{hoverSnippet(hn, 240)}</p>
 						{#if hn.siblingCount > 1}
 							<div class="hc-foot">Variant {hn.siblingIndex + 1} of {hn.siblingCount} · double-click to open</div>
 						{:else}
@@ -1170,9 +1207,9 @@
 				<div class="insp-pos" bind:this={inspEl} transition:fly={{ y: 10, duration: 160 }}>
 					<StoryMapInspector
 						node={selected}
-						roleName={roleLabel(selected.role)}
+						roleName={roleLabel(selected)}
 						timeText={fmtTime(selected.createdAt)}
-						previewText={expandText(selected.content, 4000)}
+						previewText={expandText(selected, 4000)}
 						archived={archivedIds.has(selected.id)}
 						onClose={() => (selectedId = null)}
 						onJump={() => selected && jumpTo(selected.id)}

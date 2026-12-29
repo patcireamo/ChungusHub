@@ -13,6 +13,7 @@ import { db } from '$lib/services/database';
 import { imageService } from '$lib/services/imageService';
 import { registerSettingsReload } from '$lib/services/syncedSetting';
 import { parsePresetJson, serializePresetJson, type ImportedPreset } from '$lib/services/preset-io';
+import { GROUP_DEFAULT_PRESET_ID } from '$lib/config/preset-defaults';
 import type { RegexRule } from '$lib/utils/regex-rules';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -157,9 +158,16 @@ class PresetService {
 
 	private async ensureActivePreset(): Promise<void> {
 		if (this.activePresetId && this.getEffective(this.activePresetId)) return;
-		let next = this.getAllPresets()[0] ?? null;
+		let next = this.automaticGlobalFallback();
 		if (!next) next = await this.createPreset('New Preset');
 		await this.activatePreset(next.id);
+	}
+
+	/** Automatic fallback while no explicit app preset resolves: original name order, with
+	 *  the group-only preset skipped whenever any non-group preset exists. */
+	private automaticGlobalFallback(): PromptPreset | null {
+		const presets = this.getAllPresets();
+		return presets.find((preset) => preset.id !== GROUP_DEFAULT_PRESET_ID) ?? presets[0] ?? null;
 	}
 
 	private async loadAll(): Promise<void> {
@@ -235,14 +243,15 @@ class PresetService {
 		return this.presets.get(id) ?? null;
 	}
 
-	/** Effective preset for the active id. The first-preset fallback only covers boot. */
+	/** Effective preset for the active id. The automatic fallback covers boot or a dead
+	 *  selection and never picks the group-only preset while a non-group preset exists. */
 	getActiveEffectivePreset(): PromptPreset | null {
 		if (this.activePresetId) {
 			const active = this.getEffective(this.activePresetId);
 			if (active) return active;
 		}
-		const first = this.getAllPresets()[0];
-		return first ? this.getEffective(first.id) : null;
+		const fallback = this.automaticGlobalFallback();
+		return fallback ? this.getEffective(fallback.id) : null;
 	}
 
 	hasDraft(id: string): boolean {

@@ -220,7 +220,7 @@
 										<span class="version-default">Default</span>
 									{/if}
 									{#if pinned > 0}
-										<span class="version-usage">{pinned} chat{pinned === 1 ? '' : 's'}</span>
+										<span class="version-usage">{pinned} binding{pinned === 1 ? '' : 's'}</span>
 									{/if}
 								</button>
 								<button
@@ -237,7 +237,7 @@
 										class="version-action"
 										class:is-confirming={confirmingDeleteId === version.id}
 										title={pinned > 0
-											? `${pinned} chat${pinned === 1 ? ' is' : 's are'} pinned to this version`
+											? `${pinned} binding${pinned === 1 ? ' is' : 's are'} pinned to this version`
 											: confirmingDeleteId === version.id
 												? 'Click again to delete'
 												: 'Delete version'}

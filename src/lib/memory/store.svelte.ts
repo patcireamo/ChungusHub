@@ -13,8 +13,9 @@
  * with no write, no round trip and nothing to go stale.
  */
 
-import type { Message } from '$lib/types/chat';
+import type { ChatGroupMode, GroupMember, Message } from '$lib/types/chat';
 import type { LLMCompletionResult, LLMMessage } from '$lib/types/llm';
+import { db } from '$lib/services/database';
 import { llmService } from '$lib/services/llm/provider';
 import { featurePromptsStore } from '$lib/stores/featurePrompts.svelte';
 import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
@@ -54,6 +55,7 @@ import {
 } from './branching';
 import { buildRecall } from './recall';
 import { AUTO_MAX_BATCHES, resolveConfig } from './config';
+import { memoryGroupCast, memorySpeakerFor } from './group-context';
 import type { Episode, LlmFn, MemoryConfig, MemoryMessage } from './types';
 
 export interface ChatCtx {
@@ -82,6 +84,18 @@ export interface ChatCtx {
 	/** The lorebooks this chat leaves out. Travels beside the list above because the resolver
 	 *  takes both: without it, memory would extract against books the story itself muted. */
 	mutedLorebookIds: string[];
+	/** Group chats: the title and ordered cast, when a caller already has them. Optional:
+	 *  the store loads them from the chat row for callers that only hand over the ids. */
+	chatTitle?: string;
+	groupMode?: ChatGroupMode | null;
+	groupMembers?: GroupMember[];
+}
+
+interface MemoryChatMeta {
+	chatId: string;
+	title: string;
+	groupMode: ChatGroupMode | null;
+	groupMembers: GroupMember[];
 }
 
 export type MemoryStatus = 'idle' | 'processing' | 'building' | 'rebuilding' | 'error';
@@ -178,6 +192,10 @@ class MemoryStore {
 	 * than everything derived from it. Replaced wholesale, never mutated in place.
 	 */
 	private ctx = $state.raw<ChatCtx | null>(null);
+	/** Group metadata for the active chat, loaded from the chat row so callers that only
+	 *  hand over the legacy ids (chatStore/messagesStore) still get correct speakers and
+	 *  a shared cast context. */
+	private chatMeta = $state.raw<MemoryChatMeta | null>(null);
 
 	private abort: AbortController | null = null;
 
@@ -200,7 +218,8 @@ class MemoryStore {
 	 *  nothing is extracted, the same condition prompt assembly uses to decide whether to
 	 *  filter {{chatHistory}}, so the panel, the ghosts and the prompt never disagree. */
 	macroPlaced = $derived.by(() => {
-		const p = presetForClaim(this.ctx?.presetId ?? null);
+		const ctx = this.ctx;
+		const p = presetForClaim(ctx?.presetId ?? null, !!ctx && !!this.metaFor(ctx)?.groupMode);
 		return !!p?.items?.some((it) => it.enabled && it.content.includes('{{memory}}'));
 	});
 
@@ -433,64 +452,130 @@ class MemoryStore {
 	}
 
 	/**
+	 * Group metadata for the active chat. Callers that only pass the legacy ids still get
+	 * speakers and a shared cast sheet; callers already holding a chat may pass the fields
+	 * on the ChatCtx directly.
+	 */
+	private metaFor(ctx: ChatCtx): MemoryChatMeta | null {
+		if (ctx.chatTitle !== undefined || ctx.groupMode !== undefined || ctx.groupMembers !== undefined) {
+			return {
+				chatId: ctx.chatId,
+				title: ctx.chatTitle ?? '',
+				groupMode: ctx.groupMode ?? null,
+				groupMembers: ctx.groupMembers ?? []
+			};
+		}
+		return this.chatMeta?.chatId === ctx.chatId ? this.chatMeta : null;
+	}
+
+	private async refreshChatMeta(chatId: string): Promise<MemoryChatMeta | null> {
+		try {
+			const chat = await db.getChat(chatId);
+			const meta: MemoryChatMeta | null = chat
+				? {
+						chatId,
+						title: chat.title,
+						groupMode: chat.groupMode ?? null,
+						groupMembers: chat.groupMembers ?? []
+					}
+				: null;
+			if (this.activeChatId === chatId) this.chatMeta = meta;
+			return meta;
+		} catch (e) {
+			console.error('[memory] reading chat metadata failed:', e);
+			return this.chatMeta?.chatId === chatId ? this.chatMeta : null;
+		}
+	}
+
+	/**
 	 * The global MacroContext for this chat: the same resolution every other surface
 	 * uses, built from the ChatCtx instead of the chat store (which imports this module).
 	 */
 	private macroContext(ctx: ChatCtx): MacroContext {
-		const entry = ctx.characterId
-			? characterLibraryStore.entries.find((e) => e.id === ctx.characterId && e.type === 'character')
-			: null;
-		// The chat's pinned variant, same rule as the generation path and the meters:
-		// card sheet AND linked lorebooks both come from it.
-		const data = entry ? characterLibraryStore.dataForVersion(entry, ctx.characterVersionId) : null;
-		const character: PromptCharacter | null = entry && data
-			? {
-					name: entry.identity.name,
-					traits: data.traits,
-					storyNotes: ''
-				}
-			: null;
+		const meta = this.metaFor(ctx);
+		const group = meta?.groupMode ? meta : null;
+		const entries = characterLibraryStore.entries;
+		let characters: PromptCharacter[] = [];
+		let cardLorebookIds: string[] = [];
+		let groupLabels: string[] | undefined;
+		if (group) {
+			// A group summary describes the whole scene: every still-present member is read
+			// from its OWN pinned version, and all linked books join the shared context.
+			const cast = memoryGroupCast(group.groupMembers, entries, (entry, versionId) =>
+				characterLibraryStore.dataForVersion(entry, versionId)
+			);
+			characters = cast.characters;
+			cardLorebookIds = cast.lorebookIds;
+			groupLabels = cast.labels;
+		} else {
+			const entry = ctx.characterId
+				? entries.find((e) => e.id === ctx.characterId && e.type === 'character')
+				: null;
+			// The chat's pinned variant, same rule as the generation path and the meters:
+			// card sheet AND linked lorebooks both come from it.
+			const data = entry ? characterLibraryStore.dataForVersion(entry, ctx.characterVersionId) : null;
+			if (entry && data) {
+				characters = [{ name: entry.identity.name, traits: data.traits, storyNotes: '' }];
+				cardLorebookIds = data.lorebookIds ?? [];
+			}
+		}
 		const chatMessages = ctx.leafId ? findActivePath(ctx.allMessages, ctx.leafId) : [];
 		// The persona this chat plays as, same rule and same resolver as the prompt.
 		const persona = personaEntryFor(ctx.personaId);
 		// One resolution for both halves: a preset's controls and the values they expand
 		// against belong to the same document, so reading them apart could price this chat
 		// against one preset's knobs while another's controls decide what they mean.
-		const preset = presetForClaim(ctx.presetId);
+		const preset = presetForClaim(ctx.presetId, !!group);
 		const base: MacroContext = {
-			resolvedCharacters: character ? [character] : [],
+			resolvedCharacters: characters,
 			resolvedPersona: toPromptCharacter(persona),
+			...(group ? { groupNames: groupLabels, groupTitle: group.title } : {}),
 			chatMessages,
 			controls: preset?.controls ?? [],
 			customFields: presetControlsStore.valuesFor(preset?.id ?? null),
 			memory: this.recall
 		};
-		// One scan, through the same resolver as the prompt and the meters. No budget here: a
-		// memory template is its own request, priced against its own engine connection.
-		const lore = resolveLorebooks({
-			books: lorebookStore.booksForChat({
-				cards: [...(data?.lorebookIds ?? []), ...(persona?.data.lorebookIds ?? [])],
-				chat: ctx.lorebookIds,
-				muted: ctx.mutedLorebookIds
-			}),
-			messages: chatMessages.map((m) => m.content),
+		const steeringChat = group
+			? { id: ctx.chatId, characterId: null, characterVersionId: null, groupMembers: group.groupMembers }
+			: { id: ctx.chatId, characterId: ctx.characterId, characterVersionId: ctx.characterVersionId };
+		let steeringText: string;
+		if (group) {
+			// Every member's character/version notes plus the group's global and chat notes,
+			// deduped: a summary reads the whole cast's guidance, not only one member's.
+			const texts = new Set<string>();
+			for (const target of [
+				steeringTargetForChat(steeringChat),
+				...group.groupMembers.map((member) => steeringTargetForChat(steeringChat, member.characterId))
+			]) {
+				for (const note of steeringStore.promptNotesFor(target)) {
+					const text = note.text.trim();
+					if (text) texts.add(text);
+				}
+			}
+			steeringText = [...texts].join('\n');
+		} else {
 			// Steering is scannable here too. The ctx already carries the three ids a scope is
 			// matched against, so this reads the same stack the prompt for this chat would, not
 			// the app's notes, which is the trap every other field on the ctx exists to avoid.
 			// What memory does with the notes is still nothing: they are scanned, never
 			// injected, because a summariser is not the reply the guidance is addressed to.
+			steeringText = steeringScanText(
+				steeringStore.promptNotesFor(steeringTargetForChat(steeringChat))
+			);
+		}
+		// One scan, through the same resolver as the prompt and the meters. No budget here: a
+		// memory template is its own request, priced against its own engine connection.
+		const lore = resolveLorebooks({
+			books: lorebookStore.booksForChat({
+				cards: [...cardLorebookIds, ...(persona?.data.lorebookIds ?? [])],
+				chat: ctx.lorebookIds,
+				muted: ctx.mutedLorebookIds
+			}),
+			messages: chatMessages.map((m) => m.content),
 			fields: lorebookScanFields(
 				base.resolvedCharacters ?? [],
 				base.resolvedPersona,
-				steeringScanText(
-					steeringStore.promptNotesFor(
-						steeringTargetForChat({
-							id: ctx.chatId,
-							characterId: ctx.characterId,
-							characterVersionId: ctx.characterVersionId
-						})
-					)
-				)
+				steeringText
 			),
 			history: lorebookHistory(chatMessages),
 			settings: lorebookSettingsStore.settings,
@@ -506,6 +591,7 @@ class MemoryStore {
 		this.cancel();
 		this.activeChatId = chatId;
 		this.ctx = null;
+		this.chatMeta = null;
 		this.loaded = false;
 		this.status = 'idle';
 		this.lastError = null;
@@ -516,7 +602,7 @@ class MemoryStore {
 		this.autoExtract = true;
 		this.configOverride = null;
 		this.episodes = [];
-		await this.refresh(chatId);
+		await Promise.all([this.refresh(chatId), this.refreshChatMeta(chatId)]);
 		this.loaded = true;
 	}
 
@@ -525,6 +611,7 @@ class MemoryStore {
 		this.cancel();
 		this.activeChatId = null;
 		this.ctx = null;
+		this.chatMeta = null;
 		this.loaded = false;
 		this.enabled = false;
 		this.autoExtract = true;
@@ -555,6 +642,8 @@ class MemoryStore {
 	async syncForPath(ctx: ChatCtx): Promise<void> {
 		if (ctx.chatId !== this.activeChatId) return;
 		this.ctx = ctx;
+		await this.refreshChatMeta(ctx.chatId);
+		if (ctx.chatId !== this.activeChatId) return;
 		if (!this.enabled) return;
 		// A run in flight re-reads the tree between batches and reaps on its own; letting a
 		// second reaper delete rows underneath it buys nothing.
@@ -634,7 +723,9 @@ class MemoryStore {
 	/** After an assistant turn: fire-and-forget extraction of any newly-eligible batches.
 	 *  No-op in manual mode: there the panel's Summarise is the only extraction trigger
 	 *  (reaping still runs via syncForPath, so consistency never waits). */
-	maintainAfterTurn(ctx: ChatCtx): void {
+	async maintainAfterTurn(ctx: ChatCtx): Promise<void> {
+		if (!this.active || !this.autoExtract || this.busy || ctx.chatId !== this.activeChatId) return;
+		await this.refreshChatMeta(ctx.chatId);
 		if (!this.active || !this.autoExtract || this.busy || ctx.chatId !== this.activeChatId) return;
 		void this.run(ctx, 'processing', (deps, signal) =>
 			processChat(deps, ctx.chatId, this.toMemory(ctx), ctx.leafId, {
@@ -651,6 +742,8 @@ class MemoryStore {
 	/** Foreground build over the whole backlog (after enabling, or the panel's Summarise). */
 	async build(ctx: ChatCtx): Promise<void> {
 		if (ctx.chatId !== this.activeChatId) return;
+		await this.refreshChatMeta(ctx.chatId);
+		if (ctx.chatId !== this.activeChatId) return;
 		await this.run(ctx, 'building', (deps, signal) =>
 			processChat(deps, ctx.chatId, this.toMemory(ctx), ctx.leafId, {
 				signal,
@@ -663,6 +756,8 @@ class MemoryStore {
 
 	/** Wipe stored memory and rebuild from scratch along the active path. */
 	async rebuild(ctx: ChatCtx): Promise<void> {
+		if (ctx.chatId !== this.activeChatId) return;
+		await this.refreshChatMeta(ctx.chatId);
 		if (ctx.chatId !== this.activeChatId) return;
 		await this.run(ctx, 'rebuilding', (deps, signal) =>
 			rebuildChat(deps, ctx.chatId, this.toMemory(ctx), ctx.leafId, {
@@ -857,6 +952,9 @@ class MemoryStore {
 
 	/** Project app messages onto the engine's slice, resolving speaker names. */
 	private toMemory(ctx: ChatCtx): MemoryMessage[] {
+		const meta = this.metaFor(ctx);
+		const groupMembers = meta?.groupMode ? meta.groupMembers : [];
+		const groupLabels = new Map(groupMembers.map((member) => [member.characterId, member.label]));
 		const charName =
 			(ctx.characterId && characterLibraryStore.entries.find((e) => e.id === ctx.characterId)?.identity.name?.trim()) ||
 			'Narrator';
@@ -869,19 +967,26 @@ class MemoryStore {
 			parentId: m.parentId,
 			role: m.role,
 			content: m.content,
-			speaker: this.speakerFor(m, charName, userName),
+			speaker: this.speakerFor(m, charName, userName, groupLabels),
 			editedAt: m.editedAt
 		}));
 	}
 
-	private speakerFor(m: Message, charName: string, userName: string): string {
-		if (m.role === 'assistant') return charName;
-		if (m.role === 'system') return 'System';
-		if (m.personaId) {
-			const p = characterLibraryStore.entries.find((e) => e.id === m.personaId && e.type === 'persona');
-			if (p?.identity.name?.trim()) return p.identity.name.trim();
-		}
-		return userName;
+	private speakerFor(
+		m: Message,
+		charName: string,
+		userName: string,
+		groupLabels: Map<string, string> = new Map()
+	): string {
+		return memorySpeakerFor(m, {
+			charName,
+			userName,
+			memberLabels: groupLabels,
+			characterName: (id) =>
+				characterLibraryStore.entries.find((e) => e.id === id && e.type === 'character')?.identity.name,
+			personaName: (id) =>
+				characterLibraryStore.entries.find((e) => e.id === id && e.type === 'persona')?.identity.name
+		});
 	}
 }
 

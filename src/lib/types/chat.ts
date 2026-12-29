@@ -6,6 +6,19 @@ import { normalizeAmbientConfig } from '$lib/types/ambient';
 import type { BackgroundConfig } from '$lib/types/background';
 import { normalizeBackgroundConfig } from '$lib/types/background';
 
+/** How a group chat picks who answers: rotate through the cast, or manual only. */
+export type ChatGroupMode = 'rotate' | 'manual';
+
+/** One character in a group chat's ordered cast. The label is the group-only name, so
+ *  same-named characters stay distinguishable and history keeps the name it was read with. */
+export interface GroupMember {
+	characterId: string;
+	characterVersionId: string | null;
+	position: number;
+	muted: boolean;
+	label: string;
+}
+
 export interface Chat {
 	id: string;
 	title: string;
@@ -34,6 +47,13 @@ export interface Chat {
 	 *  as written. Always go through `normalizeChatFeatureState` to read it; never
 	 *  inspect the string directly. */
 	featureState: string | null;
+	/** Group chat mode. Null or absent keeps the single-character chat behaviour, including
+	 *  for orphaned chats that carry no character. */
+	groupMode?: ChatGroupMode | null;
+	/** Revision counter for concurrent changes to the group's mode and member list. */
+	groupRev?: number;
+	/** Ordered cast, by position. Absent or empty on single chats. */
+	groupMembers?: GroupMember[];
 }
 
 /** Everything the chats panel shows about a chat that isn't on the chat row itself,
@@ -293,6 +313,12 @@ export interface Message {
 	 *  so changing the global active persona never re-labels past messages. User messages
 	 *  only; null for assistant/system and for messages created before this was tracked. */
 	personaId: string | null;
+	/** Group chats: the character that spoke this assistant turn. Locked when written, so
+	 *  history keeps its speaker after the cast or the library changes. Null or absent for
+	 *  user/system turns, single chats, and messages from before groups existed. */
+	speakerCharacterId?: string | null;
+	/** Group chats: the member label this speaker held when the turn was written. */
+	speakerName?: string | null;
 	/** A name+color for the branch this message heads, shown on the story map. Null for
 	 *  unlabeled messages (the vast majority). Story-map metadata only. */
 	branchLabel: BranchLabel | null;
@@ -381,6 +407,8 @@ export interface ChatStream {
 	/** Assistant turn a continue is streaming into: its bubble renders the live tail
 	 *  instead of the streaming indicator. Null while a fresh reply streams. */
 	continuingMessageId: string | null;
+	/** Group chats: the member writing this stream, known before the first token lands. */
+	speakerCharacterId: string | null;
 	/** Set while an opening scene is being written. The transcript paints the streaming
 	 *  bubble ALONE: an opening is a new beginning beside the ones already there, not a
 	 *  turn after them, so leaving the path on screen would read as a reply to it. */

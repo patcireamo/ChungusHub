@@ -10,17 +10,46 @@
 	import { openChatSetup } from '$lib/stores/openChatSetup.svelte';
 	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
 	import { themeStore } from '$lib/stores/theme.svelte';
+	import { groupMemberById, isGroupChat } from '$lib/utils/group-plan';
 
 	interface Props {
 		content: string;
 		thinking?: string;
+		/** Group chats: the member writing this stream, known before the first token. */
+		speakerCharacterId?: string | null;
+		speakerName?: string | null;
 	}
 
-	let { content, thinking = '' }: Props = $props();
+	let {
+		content,
+		thinking = '',
+		speakerCharacterId = null,
+		speakerName: speakerLabel = null
+	}: Props = $props();
 
 	const startedAt = Date.now();
+	const groupTurn = $derived(
+		isGroupChat(chatStore.activeChat) ||
+			(!chatStore.activeChat?.characterId && (!!speakerCharacterId || !!speakerLabel))
+	);
 	const speaker = $derived.by(() => {
-		const cid = chatStore.activeChat?.characterId;
+		const chat = chatStore.activeChat;
+		if (groupTurn) {
+			const cid = speakerCharacterId ?? null;
+			const entry = cid
+				? characterLibraryStore.entries.find((e) => e.id === cid && e.type === 'character')
+				: null;
+			const member = groupMemberById(chat, cid);
+			const label =
+				speakerLabel?.trim() || member?.label?.trim() || entry?.identity.name?.trim() || '';
+			if (!entry && !label) return null;
+			return {
+				name: label || 'Assistant',
+				imageUrl: entry?.identity.imageUrl ?? null,
+				portraitFocus: entry?.identity.portraitFocus
+			};
+		}
+		const cid = chat?.characterId;
 		if (!cid) return null;
 		const entry = characterLibraryStore.entries.find((e) => e.id === cid);
 		return entry
@@ -55,6 +84,9 @@
 	// into the meta row instead of disappearing.
 	const avatarsHidden = $derived(
 		!themeStore.appearance.showAvatars || themeStore.appearance.chatStyle === 'manuscript'
+	);
+	const forceGroupName = $derived(
+		groupTurn && avatarsHidden && !themeStore.appearance.showSpeakerName
 	);
 
 	// Live generation timer: ticks against mount time (the indicator mounts when the
@@ -100,6 +132,7 @@
 							timestamp={themeStore.appearance.showTimestamps ? startedAt : null}
 							durationMs={avatarsHidden && showGenerationTime ? nowTick - startedAt : null}
 							streaming={true}
+							forceName={forceGroupName}
 						/>
 
 						{#if hasReasoning}

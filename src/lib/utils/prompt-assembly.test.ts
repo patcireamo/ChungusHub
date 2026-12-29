@@ -18,7 +18,8 @@ import {
 	type AssembleInput
 } from './prompt-assembly';
 import { countTokens } from '$lib/tokenizer/count';
-import type { LLMMessage } from '$lib/types/llm';
+import { createSteeringNote, resolveSteeringForPrompt, steeringTargetForChat } from '$lib/types/steering';
+import type { LLMMessage, PromptPostProcessingMode } from '$lib/types/llm';
 import type { PromptControl } from '$lib/types/database';
 import {
 	createEmptyLorebook,
@@ -1414,5 +1415,548 @@ describe('the lorebook trace assembly hands back', () => {
 			);
 			expect(a.messages[0].content).toBe(a.messages[1].content);
 		}
+	});
+});
+
+describe('assemblePrompt: group prompts and context', () => {
+	const ruleFor = (speaker: string, others: string[]) =>
+		`Reply only as ${speaker}, exactly one turn. All other participants (${others.join(', ')}) are separately controlled, even if muted, and are not narrator-playable side characters: never write their dialogue, actions, reactions, thoughts, feelings, or decisions, and never continue their turns or the user's. This boundary takes precedence over any instruction to play the world or side characters. You may address or mention them and react to what has already happened, then stop and leave the answer open; never write a transcript or switch speakers.`;
+	const openingRuleFor = (speaker: string, others: string[]) =>
+		`${ruleFor(speaker, others)} Opening scene only: write one beat from the shared premise, anchored immediately in ${speaker}, doing or seeing something right now, in ${speaker}'s dialogue and POV only; keep the surroundings neutral, do not stage any other participant or the user, and stop before they respond.`;
+	const RULE_ELARA = ruleFor('Elara', ['Lila']);
+	const OPENING_RULE_ELARA = openingRuleFor('Elara', ['Lila']);
+	const GROUP_TEXT = `Group chat: Key Hunt.\nParticipants: Lila, Elara.\n${RULE_ELARA}`;
+	const GROUP = {
+		groupNames: ['Lila', 'Elara'],
+		speakerName: 'Elara',
+		groupTitle: 'Key Hunt'
+	};
+	const groupChat = {
+		id: 'group-1',
+		characterId: null,
+		characterVersionId: null,
+		groupMembers: [
+			{ characterId: 'lila', characterVersionId: 'lila-v1' },
+			{ characterId: 'elara', characterVersionId: 'elara-v1' }
+		]
+	};
+	const stored = [
+		{ id: 'u1', role: 'user', content: '{{char}} asks {{user}}.', parentId: null },
+		{
+			id: 'a1',
+			role: 'assistant',
+			content: 'I hold {{char}}.',
+			parentId: 'u1',
+			speakerCharacterId: 'lila',
+			speakerName: 'Lila',
+			attachments: [{ kind: 'image', path: 'images/chat/a.png' }]
+		},
+		{
+			id: 'a2',
+			role: 'assistant',
+			content: '{{char}} agrees.',
+			parentId: 'a1',
+			speakerCharacterId: 'elara',
+			speakerName: 'Elara'
+		}
+	];
+
+	test('adds the shared context and final rule, priced before the budget', () => {
+		const a = assemblePrompt(
+			input(preset([item('You play {{char}}.')]), {
+				resolvedCharacters: [{ name: 'Card Lila', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(a.messages).toEqual([
+			{ role: 'system', content: GROUP_TEXT },
+			{ role: 'system', content: 'You play Elara.' },
+			{ role: 'system', content: RULE_ELARA }
+		]);
+		expect(a.breakdown.context).toBe(countTokens(GROUP_TEXT, MODEL) + countTokens(RULE_ELARA, MODEL));
+		expect(a.breakdown.total).toBe(
+			a.breakdown.preset + a.breakdown.context + a.breakdown.memory + a.breakdown.chat
+		);
+	});
+
+	test('leaves a single-chat prompt exactly as it was: no group context, no name prefixes', () => {
+		const a = assemblePrompt(
+			input(preset([item('{{char}} / {{user}}'), item('{{chatHistory}}')]), {
+				resolvedCharacters: [{ name: 'Lila', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				chatMessages: [
+					msg('u', 'user', 'Hi {{char}}'),
+					{ ...msg('a', 'assistant', 'Hello {{user}}'), speakerCharacterId: 'lila', speakerName: 'Lila' }
+				],
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(a.messages).toEqual([
+			{ role: 'system', content: 'Lila / Tom' },
+			{ role: 'user', content: 'Hi Lila' },
+			{ role: 'assistant', content: 'Hello Tom' }
+		]);
+	});
+
+	test('prefixes speaker names before role merge, preserves images and leaves stored bytes alone', () => {
+		const a = assemblePrompt(
+			input(preset([item('{{chatHistory}}')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				chatMessages: stored,
+				postProcessing: { mode: 'merge' }
+			})
+		);
+		expect(a.messages).toEqual([
+			{ role: 'system', content: GROUP_TEXT },
+			{ role: 'user', content: 'Tom: Key Hunt asks Tom.' },
+			{
+				role: 'assistant',
+				content: 'Lila: I hold Lila.\n\nElara: Elara agrees.',
+				images: ['images/chat/a.png']
+			},
+			{ role: 'system', content: RULE_ELARA }
+		]);
+		expect(stored[1].content).toBe('I hold {{char}}.');
+	});
+
+	test('{{chatHistoryLastN}} uses the same speaker names and group title', () => {
+		const a = assemblePrompt(
+			input(preset([item('{{chatHistoryLast2}}')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				chatMessages: stored,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(a.messages[1].content).toBe('Lila: I hold Lila.\n\nElara: Elara agrees.');
+	});
+
+	test('keeps the speaker names on remaining turns after context-budget trimming', () => {
+		const full = assemblePrompt(
+			input(preset([item('{{chatHistory}}')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				chatMessages: stored,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		const a = assemblePrompt(
+			input(preset([item('{{chatHistory}}')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				chatMessages: stored,
+				contextBudget: full.breakdown.total - 1,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(a.trimmedMessages).toBeGreaterThan(0);
+		expect(a.messages[0]).toEqual({ role: 'system', content: GROUP_TEXT });
+		expect(a.messages.at(-1)).toEqual({ role: 'system', content: RULE_ELARA });
+		const injected = a.messages.slice(1, -1);
+		expect(injected.length).toBeGreaterThan(0);
+		expect(injected.every((m) => /^(Tom|Lila|Elara): /.test(m.content))).toBe(true);
+		expect(injected.some((m) => m.content.startsWith('Elara: '))).toBe(true);
+	});
+
+	test('strict connections get the speaker instruction as a trailing virtual user turn', () => {
+		const strict = assemblePrompt(
+			input(preset([item('Rules.')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				postProcessing: { mode: 'strict' }
+			})
+		);
+		expect(strict.messages).toEqual([
+			{ role: 'system', content: `${GROUP_TEXT}\n\nRules.` },
+			{ role: 'user', content: RULE_ELARA }
+		]);
+		const merged = assemblePrompt(
+			input(preset([item('Rules.')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				postProcessing: { mode: 'merge' }
+			})
+		);
+		expect(merged.messages).toEqual([
+			{ role: 'system', content: `${GROUP_TEXT}\n\nRules.\n\n${RULE_ELARA}` }
+		]);
+	});
+
+	test('Continue keeps its nudge and anchor, with the rule before the nudge', () => {
+		const target = {
+			id: 'a1',
+			role: 'assistant',
+			content: 'Stored {{char}} says',
+			parentId: 'u1',
+			speakerCharacterId: 'lila',
+			speakerName: 'Lila'
+		};
+		const a = assemblePrompt(
+			input(preset([item('Rules.'), item('{{chatHistory}}')], { continuePrompt: 'Keep going as {{char}}.' }), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				chatMessages: [stored[0]],
+				continuation: target as any,
+				postProcessing: { mode: 'strict' }
+			})
+		);
+		expect(a.continuationSent).toBe('Stored Lila says');
+		expect(a.messages[a.messages.length - 2]).toEqual({ role: 'assistant', content: 'Stored Lila says' });
+		expect(a.messages[a.messages.length - 1]).toEqual({
+			role: 'user',
+			content: `${RULE_ELARA}\n\nKeep going as Elara.`
+		});
+	});
+
+	test('Rewrite keeps its instruction, raw target bytes, and puts the rule first in the final turn', () => {
+		const a = assemblePrompt(
+			input(
+				preset([item('Rules.')], { rewritePrompt: 'Fix {{note}} for {{char}}.' }),
+				{
+					resolvedCharacters: [{ name: 'Elara', traits: {} }],
+					resolvedPersona: { name: 'Tom', traits: {} },
+					...GROUP,
+					rewrite: {
+						message: {
+							id: 'a1',
+							role: 'assistant',
+							content: 'Raw {{char}}',
+							parentId: null,
+							speakerName: 'Lila'
+						} as any,
+						note: 'this line'
+					},
+					postProcessing: { mode: 'strict' }
+				}
+			)
+		);
+		expect(a.continuationSent).toBeUndefined();
+		expect(a.messages.at(-2)).toEqual({ role: 'assistant', content: 'Raw {{char}}' });
+		expect(a.messages.at(-1)).toEqual({
+			role: 'user',
+			content: `${RULE_ELARA}\n\nFix this line for Elara.`
+		});
+	});
+
+	test('Promptvergleich: Lila and Elara see their own card, book and steering but both see the history', () => {
+		const lilaBook = createEmptyLorebook('Lila Book');
+		lilaBook.entries = [{ ...createEmptyLorebookEntry(), content: 'LILA-LORE', constant: true }];
+		const elaraBook = createEmptyLorebook('Elara Book');
+		elaraBook.entries = [{ ...createEmptyLorebookEntry(), content: 'ELARA-LORE', constant: true }];
+		const notes = [
+			createSteeringNote({ text: 'LILA-ONLY-NOTE', scope: 'character', scopeId: 'lila' }),
+			createSteeringNote({ text: 'ELARA-ONLY-NOTE', scope: 'character', scopeId: 'elara' }),
+			createSteeringNote({ text: 'GLOBAL-NOTE', scope: 'global', scopeId: null })
+		];
+		const promptPreset = preset([
+			item('You play {{char}}.\n{{description}}\nLore: {{lorebook}}\n{{chatHistory}}')
+		]);
+		const history = [
+			msg('u1', 'user', 'Who has the key?'),
+			{
+				...msg('a1', 'assistant', 'I have the key.'),
+				speakerCharacterId: 'lila',
+				speakerName: 'Lila'
+			}
+		];
+		const buildFor = (speakerName: string, description: string, book: Lorebook, steeringId: string) => {
+			const target = steeringTargetForChat(groupChat, steeringId);
+			const resolvedNotes = resolveSteeringForPrompt(notes, target, { depth: 0, role: 'system' });
+			const a = assemblePrompt(
+				input(promptPreset, {
+					resolvedCharacters: [{ name: speakerName, traits: { description } }],
+					resolvedPersona: { name: 'Tom', traits: {} },
+					groupNames: ['Lila', 'Elara'],
+					speakerName,
+					groupTitle: 'Key Hunt',
+					lorebooks: [book],
+					chatMessages: history,
+					steering: {
+						notes: resolvedNotes,
+						wrapper: '<steering>{{steering}}</steering>'
+					},
+					postProcessing: { mode: 'none' }
+				})
+			);
+			return a.messages.map((m) => m.content).join('\n');
+		};
+		const lila = buildFor('Lila', 'LILA-CARD', lilaBook, 'lila');
+		const elara = buildFor('Elara', 'ELARA-CARD', elaraBook, 'elara');
+
+		expect(lila).toContain('You play Lila.');
+		expect(lila).toContain('LILA-CARD');
+		expect(lila).toContain('LILA-LORE');
+		expect(lila).toContain('LILA-ONLY-NOTE');
+		expect(lila).toContain('GLOBAL-NOTE');
+		expect(lila).not.toContain('ELARA-CARD');
+		expect(lila).not.toContain('ELARA-LORE');
+		expect(lila).not.toContain('ELARA-ONLY-NOTE');
+
+		expect(elara).toContain('You play Elara.');
+		expect(elara).toContain('ELARA-CARD');
+		expect(elara).toContain('ELARA-LORE');
+		expect(elara).toContain('ELARA-ONLY-NOTE');
+		expect(elara).toContain('GLOBAL-NOTE');
+		// Lila's answer is visible to Elara, with her name intact; her private material is not.
+		expect(elara).toContain('Lila: I have the key.');
+		expect(elara).not.toContain('LILA-CARD');
+		expect(elara).not.toContain('LILA-LORE');
+		expect(elara).not.toContain('LILA-ONLY-NOTE');
+	});
+
+	test('names every other member, including muted ones, and switches with the active speaker', () => {
+		const names = ['Lila', 'Mara', 'Elara'];
+		const build = (speaker: string) =>
+			assemblePrompt(
+				input(preset([item('Rules.')]), {
+					resolvedCharacters: [{ name: speaker, traits: {} }],
+					resolvedPersona: { name: 'Tom', traits: {} },
+					groupNames: names,
+					speakerName: speaker,
+					groupTitle: 'Key Hunt',
+					postProcessing: { mode: 'none' }
+				})
+			);
+		const elaraRule = ruleFor('Elara', ['Lila', 'Mara']);
+		expect(build('Elara').messages).toEqual([
+			{
+				role: 'system',
+				content: `Group chat: Key Hunt.\nParticipants: ${names.join(', ')}.\n${elaraRule}`
+			},
+			{ role: 'system', content: 'Rules.' },
+			{ role: 'system', content: elaraRule }
+		]);
+		const lilaRule = ruleFor('Lila', ['Mara', 'Elara']);
+		expect(build('Lila').messages).toEqual([
+			{
+				role: 'system',
+				content: `Group chat: Key Hunt.\nParticipants: ${names.join(', ')}.\n${lilaRule}`
+			},
+			{ role: 'system', content: 'Rules.' },
+			{ role: 'system', content: lilaRule }
+		]);
+	});
+
+	test('places the final rule after history with the role each provider mode requires', () => {
+		const p = preset([item('Rules.'), item('{{chatHistory}}')]);
+		const history = [
+			msg('u1', 'user', 'Hi'),
+			{ ...msg('a1', 'assistant', 'Hello'), speakerCharacterId: 'lila', speakerName: 'Lila' }
+		];
+		const build = (mode: PromptPostProcessingMode, chatMessages = history) =>
+			assemblePrompt(
+				input(p, {
+					resolvedCharacters: [{ name: 'Elara', traits: {} }],
+					resolvedPersona: { name: 'Tom', traits: {} },
+					...GROUP,
+					chatMessages,
+					postProcessing: { mode }
+				})
+			);
+
+		expect(build('none').messages).toEqual([
+			{ role: 'system', content: GROUP_TEXT },
+			{ role: 'system', content: 'Rules.' },
+			{ role: 'user', content: 'Tom: Hi' },
+			{ role: 'assistant', content: 'Lila: Hello' },
+			{ role: 'system', content: RULE_ELARA }
+		]);
+		expect(build('merge').messages).toEqual([
+			{ role: 'system', content: `${GROUP_TEXT}\n\nRules.` },
+			{ role: 'user', content: 'Tom: Hi' },
+			{ role: 'assistant', content: 'Lila: Hello' },
+			{ role: 'system', content: RULE_ELARA }
+		]);
+		const semiStrict = [
+			{ role: 'system', content: `${GROUP_TEXT}\n\nRules.` },
+			{ role: 'user', content: 'Tom: Hi' },
+			{ role: 'assistant', content: 'Lila: Hello' },
+			{ role: 'user', content: RULE_ELARA }
+		];
+		expect(build('semi-strict').messages).toEqual(semiStrict);
+		expect(build('strict').messages).toEqual(semiStrict);
+		expect(build('single-user').messages).toEqual([
+			{
+				role: 'user',
+				content: `${GROUP_TEXT}\n\nRules.\n\nTom: Hi\n\nLila: Hello\n\n${RULE_ELARA}`
+			}
+		]);
+		// A demoted trailing rule merges into an adjacent user turn, not into system or assistant.
+		expect(build('semi-strict', [msg('u1', 'user', 'Hi')]).messages).toEqual([
+			{ role: 'system', content: `${GROUP_TEXT}\n\nRules.` },
+			{ role: 'user', content: `Tom: Hi\n\n${RULE_ELARA}` }
+		]);
+	});
+
+	test('prices the final rule and integrated Continue/Rewrite rules in the breakdown', () => {
+		const groupTokens = countTokens(GROUP_TEXT, MODEL);
+		const ruleTokens = countTokens(RULE_ELARA, MODEL);
+		const baseInput = {
+			resolvedCharacters: [{ name: 'Elara', traits: {} }],
+			resolvedPersona: { name: 'Tom', traits: {} },
+			...GROUP
+		};
+		const base = assemblePrompt(
+			input(preset([item('Rules.')]), {
+				...baseInput,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(base.breakdown.context).toBe(groupTokens + ruleTokens);
+
+		const target = {
+			id: 'a1',
+			role: 'assistant',
+			content: 'Stored {{char}} says',
+			parentId: 'u1',
+			speakerCharacterId: 'lila',
+			speakerName: 'Lila'
+		};
+		const cont = assemblePrompt(
+			input(preset([item('Rules.')], { continuePrompt: 'Go on.' }), {
+				...baseInput,
+				continuation: target as any,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(cont.breakdown.context).toBe(groupTokens);
+		expect(cont.breakdown.chat).toBe(
+			countTokens('Stored Lila says', MODEL) + countTokens(`${RULE_ELARA}\n\nGo on.`, MODEL)
+		);
+		expect(cont.breakdown.total).toBe(
+			cont.breakdown.preset + cont.breakdown.context + cont.breakdown.memory + cont.breakdown.chat
+		);
+
+		const rewrite = assemblePrompt(
+			input(preset([item('Rules.')], { rewritePrompt: 'Fix {{note}} for {{char}}.' }), {
+				...baseInput,
+				rewrite: {
+					message: {
+						id: 'a1',
+						role: 'assistant',
+						content: 'Raw {{char}}',
+						parentId: null,
+						speakerName: 'Lila'
+					} as any,
+					note: 'this line'
+				},
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(rewrite.breakdown.context).toBe(groupTokens);
+		expect(rewrite.breakdown.chat).toBe(
+			countTokens('Raw {{char}}', MODEL) +
+				countTokens(`${RULE_ELARA}\n\nFix this line for Elara.`, MODEL)
+		);
+		expect(rewrite.breakdown.total).toBe(
+			rewrite.breakdown.preset +
+				rewrite.breakdown.context +
+				rewrite.breakdown.memory +
+				rewrite.breakdown.chat
+		);
+	});
+
+	test('Continue with a blank nudge puts the rule just before the assistant prefill and keeps the anchor', () => {
+		const target = {
+			id: 'a1',
+			role: 'assistant',
+			content: 'Stored {{char}} says',
+			parentId: 'u1',
+			speakerCharacterId: 'lila',
+			speakerName: 'Lila'
+		};
+		const a = assemblePrompt(
+			input(preset([item('Rules.'), item('{{chatHistory}}')], { continuePrompt: '' }), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				chatMessages: [stored[0]],
+				continuation: target as any,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(a.continuationSent).toBe('Stored Lila says');
+		expect(a.messages.slice(-2)).toEqual([
+			{ role: 'user', content: RULE_ELARA },
+			{ role: 'assistant', content: 'Stored Lila says' }
+		]);
+	});
+
+	test('empty-preset fallback and opening-style turns keep the final rule', () => {
+		const fallback = assemblePrompt(
+			input(preset([]), {
+				...GROUP,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(fallback.messages).toEqual([
+			{ role: 'system', content: GROUP_TEXT },
+			{ role: 'system', content: DEFAULT_SYSTEM_PROMPT },
+			{ role: 'system', content: RULE_ELARA }
+		]);
+		expect(fallback.breakdown.context).toBe(
+			countTokens(GROUP_TEXT, MODEL) + countTokens(RULE_ELARA, MODEL)
+		);
+		expect(fallback.breakdown.total).toBe(fallback.breakdown.preset + fallback.breakdown.context);
+
+		expect(
+			assemblePrompt(input(preset([]), { ...GROUP, postProcessing: { mode: 'strict' } })).messages
+		).toEqual([
+			{ role: 'system', content: `${GROUP_TEXT}\n\n${DEFAULT_SYSTEM_PROMPT}` },
+			{ role: 'user', content: RULE_ELARA }
+		]);
+
+		const opening = assemblePrompt(
+			input(preset([item('Rules.'), item('{{chatHistory}}')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				openingScene: true,
+				chatMessages: [msg('virtual-opening-scene', 'user', '((OOC: Generate the opening scene.))')],
+				postProcessing: { mode: 'merge' }
+			})
+		);
+		expect(opening.messages).toEqual([
+			{ role: 'system', content: `${GROUP_TEXT}\n\nRules.` },
+			{ role: 'user', content: 'Tom: ((OOC: Generate the opening scene.))' },
+			{ role: 'system', content: OPENING_RULE_ELARA }
+		]);
+		expect(opening.breakdown.context).toBe(
+			countTokens(GROUP_TEXT, MODEL) + countTokens(OPENING_RULE_ELARA, MODEL)
+		);
+		expect(
+			assemblePrompt(
+				input(preset([item('Rules.')]), {
+					...GROUP,
+					openingScene: true,
+					postProcessing: { mode: 'strict' }
+				})
+			).messages
+		).toEqual([
+			{ role: 'system', content: `${GROUP_TEXT}\n\nRules.` },
+			{ role: 'user', content: OPENING_RULE_ELARA }
+		]);
+		const trimmed = assemblePrompt(
+			input(preset([item('Rules.'), item('{{chatHistory}}')]), {
+				resolvedCharacters: [{ name: 'Elara', traits: {} }],
+				resolvedPersona: { name: 'Tom', traits: {} },
+				...GROUP,
+				openingScene: true,
+				chatMessages: [msg('virtual-opening-scene', 'user', '((OOC: Generate the opening scene.))')],
+				contextBudget: opening.breakdown.total - 1,
+				postProcessing: { mode: 'none' }
+			})
+		);
+		expect(trimmed.messages.at(-1)).toEqual({ role: 'system', content: OPENING_RULE_ELARA });
 	});
 });

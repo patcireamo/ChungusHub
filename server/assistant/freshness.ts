@@ -62,7 +62,9 @@ function messageState(id: string): CurrentState | null {
 			personaId: raw.personaId ?? null,
 			role: raw.role,
 			chatId: raw.chatId,
-			parentId: raw.parentId ?? null
+			parentId: raw.parentId ?? null,
+			speakerCharacterId: raw.speakerCharacterId ?? null,
+			speakerName: raw.speakerName ?? null
 		}),
 		label: `a ${raw.role} message${chat ? ` in "${chat.title}"` : ''}`
 	};
@@ -109,13 +111,33 @@ function chatState(id: string): CurrentState | null {
 	// covers which thread is being read as well as what the rows hold. This is the
 	// signal for a branch move on a chat the workspace note is NOT stamping.
 	const rows = (serverDb.getMessagesByChat(id) as RawMessage[])
-		.map((m) => [m.id, m.parentId ?? null, m.role, m.content, m.personaId ?? null] as const)
+		.map(
+			(m) =>
+				[
+					m.id,
+					m.parentId ?? null,
+					m.role,
+					m.content,
+					m.personaId ?? null,
+					m.speakerCharacterId ?? null,
+					m.speakerName ?? null
+				] as const
+		)
 		.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 	return {
 		rev: revHash({
 			title: chat.title,
 			characterId: chat.characterId ?? null,
 			characterVersionId: chat.characterVersionId ?? null,
+			groupMode: chat.groupMode ?? null,
+			groupRev: chat.groupRev ?? 0,
+			groupMembers: (chat.groupMembers ?? []).map((m) => [
+				m.characterId,
+				m.characterVersionId ?? null,
+				m.position,
+				m.muted,
+				m.label
+			]),
 			activeLeafId: chat.activeLeafId ?? null,
 			rows
 		}),

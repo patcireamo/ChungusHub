@@ -3,6 +3,7 @@
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import ChatDefaultSelect from './ChatDefaultSelect.svelte';
 	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
+	import { chatStore } from '$lib/stores/chat.svelte';
 	import { connectionStore } from '$lib/stores/connections.svelte';
 	import { presetService } from '$lib/services/presets.svelte';
 	import { chatPersonaEntry } from '$lib/utils/chat-setup';
@@ -233,7 +234,8 @@
 	}
 
 	async function handleDelete() {
-		await characterLibraryStore.deleteEntry(entryId);
+		const usage = await characterLibraryStore.deleteEntry(entryId);
+		chatStore.unbindCharacterFromChats(usage.chatIds, [entryId]);
 		onClose();
 	}
 

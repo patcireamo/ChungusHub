@@ -5,33 +5,48 @@
 	import SpriteLayer from './SpriteLayer.svelte';
 	import { viewport } from '$lib/stores/viewport.svelte';
 	import { chatStore } from '$lib/stores/chat.svelte';
-	import { messageStore } from '$lib/stores/messages.svelte';
+	import { messageStore, type LastReplacePlan } from '$lib/stores/messages.svelte';
 	import { toastStore } from '$lib/stores/toast.svelte';
 	import { uiStore } from '$lib/stores/ui.svelte';
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import Button from '$lib/components/ui/Button.svelte';
+	import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
 	import EmptyState from '$lib/components/ui/EmptyState.svelte';
+	import { holdMsForBlast } from '$lib/components/ui/HoldToConfirmButton.svelte';
 	import type { MessageAttachment } from '$lib/types/chat';
 
 	let chatState = $derived(chatStore.currentChatState);
 	// Everything the transcript paints comes off the VISIBLE stream, so a reply still
 	// arriving in a chat the reader has left cannot spill its tokens into this one.
 	let stream = $derived(chatStore.visibleStream);
-	let isStreaming = $derived(stream !== null);
+	// A reply being written for this chat that this page never started: after a reload (the
+	// ordinary way a phone comes back), or from another device. It has no token stream here,
+	// but the chat is genuinely busy, its Stop has to work, and the server status names its
+	// group speaker so the live bubble keeps the right face and name.
+	let liveElsewhere = $derived(chatStore.visibleLiveElsewhere);
+	let isStreaming = $derived(stream !== null || liveElsewhere !== null);
 	let streamingContent = $derived(stream?.content ?? '');
 	let streamingThinking = $derived(stream?.thinking ?? '');
+	let streamingSpeakerCharacterId = $derived(
+		stream?.speakerCharacterId ?? liveElsewhere?.speakerCharacterId ?? null
+	);
+	let streamingSpeakerName = $derived(liveElsewhere?.speakerName ?? null);
 	let continuingMessageId = $derived(stream?.continuingMessageId ?? null);
 	let openingSceneStream = $derived(stream?.openingScene ?? false);
-	// A reply being written for this chat that this page never started: after a reload (the
-	// ordinary way a phone comes back), or from another device. It has no stream here to
-	// paint, but the chat is genuinely busy and its Stop has to work.
-	let liveElsewhere = $derived(chatStore.visibleLiveElsewhere);
 	// The composer asks the app instead: a generation running anywhere holds the one abort
 	// controller, so this chat offers Stop rather than a Send that would race it. That flag
 	// counts the foreign reply above, so this is still the whole busy state.
 	let busy = $derived(messageStore.isStreaming);
 	let activePath = $derived(chatState?.activePath ?? []);
 	let allMessages = $derived(chatState?.allMessages ?? []);
+	let pendingReplace = $state<LastReplacePlan | null>(null);
+	let replaceMessage = $derived.by(() => {
+		const pending = pendingReplace;
+		if (!pending) return '';
+		return `This deletes ${pending.count} message${pending.count === 1 ? '' : 's'}${
+			pending.branches > 1 ? ` across ${pending.branches} branches` : ''
+		} and generates a fresh reply. This can't be undone.`;
+	});
 
 	// Chats are only born from the New chat flow (character + persona picked
 	// through the Library), so this hands off to it rather than creating anything here.
@@ -56,10 +71,24 @@
 	// ⌘/Ctrl+Enter and `/retry`, both landing on the last reply's own Retry → "Replace current",
 	// or on a rewrite to the note `/retry` was given. No try/catch here on purpose: unlike
 	// continueMessage, retryMessageResponse already toasts its own failures, so wrapping it would
-	// double every error message.
-	function handleRegenerateLast(note?: string) {
-		if (!chatState) return;
-		messageStore.regenerateLastResponse('replace', note);
+	// double every error message. The store resolves Manual's speaker and pins the target before
+	// the counted confirmation; confirming re-checks that same target, so a branch switch while
+	// the dialog stands aborts instead of acting on whatever is now last.
+	async function handleRegenerateLast(note?: string) {
+		const plan = await messageStore.prepareLastReplace(note);
+		if (!plan) return;
+		if (plan.needsConfirm) {
+			pendingReplace = plan;
+			return;
+		}
+		await messageStore.confirmLastReplace(plan);
+	}
+
+	function confirmReplaceLast() {
+		const pending = pendingReplace;
+		pendingReplace = null;
+		if (!pending) return;
+		void messageStore.confirmLastReplace(pending);
 	}
 
 	// The same call with the non-destructive action: keep what is there and add a sibling to
@@ -148,7 +177,7 @@
 		<div class="chat-content" onwheel={handleMarginWheel}>
 			<div class="chat-center-shell">
 				<div class="chat-message-pane">
-					<MessageList bind:scrollEl messages={activePath} {allMessages} {isStreaming} {streamingContent} {streamingThinking} {continuingMessageId} {openingSceneStream} onContentShift={handleContentShift} />
+					<MessageList bind:scrollEl messages={activePath} {allMessages} {isStreaming} {streamingContent} {streamingThinking} {streamingSpeakerCharacterId} {streamingSpeakerName} {continuingMessageId} {openingSceneStream} onContentShift={handleContentShift} />
 				</div>
 
 				<div class="chat-input-pane">
@@ -187,6 +216,19 @@
 		<SpriteLayer />
 	{/if}
 	<PortraitViewer />
+	<ConfirmDialog
+		open={pendingReplace !== null}
+		title="Replace reply?"
+		message={replaceMessage}
+		confirmLabel={pendingReplace
+			? `Delete ${pendingReplace.count} message${pendingReplace.count === 1 ? '' : 's'} & replace`
+			: 'Replace'}
+		variant="danger"
+		destructive
+		holdMs={holdMsForBlast(pendingReplace?.count ?? 0)}
+		onConfirm={confirmReplaceLast}
+		onCancel={() => (pendingReplace = null)}
+	/>
 </div>
 
 <style>

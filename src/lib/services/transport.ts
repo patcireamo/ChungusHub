@@ -723,6 +723,9 @@ export interface LiveChatGeneration {
 	/** How long it has been running. Measured server-side and sent as a duration, so the two
 	 *  machines' clocks never have to agree about when it started. */
 	runningMs: number;
+	/** Group chats: the member writing this reply, captured when the request started. */
+	speakerCharacterId?: string | null;
+	speakerName?: string | null;
 }
 
 /** In-flight llm-status requests, resolved by the matching llm-status-result. */

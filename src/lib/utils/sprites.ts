@@ -9,6 +9,7 @@
  * pack ships `Joy.png` and a model answers "joy".
  */
 import type { CharacterSprite } from '$lib/types/library';
+import type { Message } from '$lib/types/chat';
 import { parseJsonObject } from '$lib/utils/json-extract';
 // These three live in `shared/` because the server seeds the example character through them
 // too, and it cannot import `$lib`. Re-exported here so this file stays the client's one door.
@@ -80,6 +81,41 @@ export function spriteForLabel(
 	if (!label) return null;
 	const key = normalizeSpriteLabel(label).toLowerCase();
 	return sprites?.find((s) => s.label.toLowerCase() === key) ?? null;
+}
+
+/** Whose face the desktop sprite layer draws: a group follows its newest reply's speaker;
+ *  a single chat keeps its bound character. */
+export function activeSpriteCharacterId(
+	chat: { characterId?: string | null; groupMode?: string | null } | null | undefined,
+	newestReply: { role?: string; speakerCharacterId?: string | null } | null | undefined
+): string | null {
+	if (chat?.groupMode) {
+		if (!newestReply || newestReply.role !== 'assistant') return null;
+		return newestReply.speakerCharacterId?.trim() || null;
+	}
+	return chat?.characterId ?? null;
+}
+
+/** The picture to draw from the turns already read, restricted to the active character in a
+ *  group so one member's label never resolves against another member's sprite pool. */
+export function activeSpritePath(opts: {
+	sprites: CharacterSprite[] | undefined;
+	defaultSprite: string | null | undefined;
+	path: Pick<Message, 'role' | 'speakerCharacterId' | 'spriteLabel'>[];
+	characterId: string | null;
+	groupMode?: string | null;
+}): string | null {
+	const { sprites, defaultSprite, path, characterId, groupMode } = opts;
+	for (let i = path.length - 1; i >= 0; i--) {
+		const turn = path[i];
+		if (turn.role !== 'assistant' || !turn.spriteLabel) continue;
+		if (groupMode && turn.speakerCharacterId !== characterId) continue;
+		// A reading whose sprite has since been deleted keeps walking rather than falling
+		// to the default: an older known picture is closer to the truth than a reset.
+		const sprite = spriteForLabel(sprites, turn.spriteLabel);
+		if (sprite) return sprite.path;
+	}
+	return defaultSprite ?? null;
 }
 
 /**

@@ -52,10 +52,12 @@ const {
 	chatPersonaClaim,
 	chatPreset,
 	chatPresetClaim,
+	chatPresetDefault,
 	chatPresetId,
 	presetForClaim,
 	resolvePersonaId,
-	resolvePromptTarget
+	resolvePromptTarget,
+	GROUP_DEFAULT_PRESET_ID
 } = await import('./chat-setup');
 
 function connection(id: string, model: string, contextSize: number): Connection {
@@ -108,6 +110,20 @@ function chat(
 			persona: claimedPersona,
 			preset: claimedPreset
 		})
+	};
+}
+
+function groupChat(
+	claimedPreset: string | null = null,
+	featureState?: string | null
+): Chat {
+	const base = chat(null, null, claimedPreset);
+	return {
+		...base,
+		characterId: null,
+		characterVersionId: null,
+		groupMode: 'rotate',
+		featureState: featureState === undefined ? base.featureState : featureState
 	};
 }
 
@@ -179,8 +195,11 @@ describe('the preset a chat is built from', () => {
 
 	beforeEach(() => {
 		for (const key of Object.keys(presets)) delete presets[key];
-		for (const id of [APP_PRESET, OWN_PRESET]) {
-			presets[id] = { id, name: id, items: [], controls: [] };
+		for (const id of [APP_PRESET, OWN_PRESET, GROUP_DEFAULT_PRESET_ID]) {
+			presets[id] =
+				id === GROUP_DEFAULT_PRESET_ID
+					? { id, name: 'Standard Chungus Group', items: [], controls: [] }
+					: { id, name: id, items: [], controls: [] };
 		}
 		appPresetId = APP_PRESET;
 	});
@@ -216,10 +235,65 @@ describe('the preset a chat is built from', () => {
 		}
 	});
 
+	test('an unpinned group resolves to the group default; single and non-group contexts stay on the app preset', () => {
+		const group = groupChat(null);
+		const before = structuredClone(group);
+		expect(chatPreset(group)?.id).toBe(GROUP_DEFAULT_PRESET_ID);
+		expect(chatPresetDefault(group)?.id).toBe(GROUP_DEFAULT_PRESET_ID);
+		expect(presetForClaim(null, true)?.id).toBe(GROUP_DEFAULT_PRESET_ID);
+		expect(presetForClaim(null)?.id).toBe(APP_PRESET);
+		expect(chatPresetDefault(chat(null))?.id).toBe(APP_PRESET);
+		// Resolution reads the row and never mutates or rewrites it.
+		expect(group).toEqual(before);
+		expect(chatPresetClaim(group)).toBeNull();
+		expect(chatPresetId(group)).toBeNull();
+	});
+
+	test('an existing old group blob with no preset claim resolves to the group default unchanged', () => {
+		const oldBlob = JSON.stringify({ steeringHistory: ['Old.'] });
+		const oldGroup = groupChat(null, oldBlob);
+		expect(chatPresetClaim(oldGroup)).toBeNull();
+		expect(chatPreset(oldGroup)?.id).toBe(GROUP_DEFAULT_PRESET_ID);
+		expect(oldGroup.featureState).toBe(oldBlob);
+	});
+
+	test('an explicit group claim wins; a dead claim falls through to the group default and keeps its id', () => {
+		const claimed = groupChat(OWN_PRESET);
+		expect(chatPresetClaim(claimed)).toBe(OWN_PRESET);
+		expect(chatPresetId(claimed)).toBe(OWN_PRESET);
+		expect(chatPreset(claimed)?.id).toBe(OWN_PRESET);
+
+		const dead = groupChat('gone');
+		expect(chatPresetClaim(dead)).toBe('gone');
+		expect(chatPresetId(dead)).toBeNull();
+		expect(chatPreset(dead)?.id).toBe(GROUP_DEFAULT_PRESET_ID);
+		// Non-group keeps the original app fallback for the same dead claim.
+		expect(chatPreset(chat(null, null, 'gone'))?.id).toBe(APP_PRESET);
+	});
+
+	test('a group without the bundled default falls back to the app preset, never selecting it for non-group', () => {
+		delete presets[GROUP_DEFAULT_PRESET_ID];
+		expect(chatPreset(groupChat(null))?.id).toBe(APP_PRESET);
+		expect(chatPresetDefault(groupChat(null))?.id).toBe(APP_PRESET);
+		expect(presetForClaim(null, true)?.id).toBe(APP_PRESET);
+		expect(chatPreset(chat(null))?.id).toBe(APP_PRESET);
+	});
+
+	test('an edited effective group preset is what the group resolves to', () => {
+		presets[GROUP_DEFAULT_PRESET_ID] = {
+			id: GROUP_DEFAULT_PRESET_ID,
+			name: 'Standard Chungus Group Draft',
+			items: [],
+			controls: []
+		};
+		expect(chatPreset(groupChat(null))?.name).toBe('Standard Chungus Group Draft');
+	});
+
 	test('with no preset anywhere, a chat is built from none rather than throwing', () => {
 		for (const key of Object.keys(presets)) delete presets[key];
 		appPresetId = null;
 		expect(chatPreset(chat(null, null, OWN_PRESET))).toBeNull();
+		expect(chatPreset(groupChat(null))).toBeNull();
 	});
 });
 

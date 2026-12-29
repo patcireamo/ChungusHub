@@ -140,6 +140,167 @@ describe('advanceNewChat', () => {
 	});
 });
 
+describe('group chat flow', () => {
+	test('startGroupChat opens the Library on Characters in group mode with the preselected cast', () => {
+		uiStore.startGroupChat(['char-1', 'char-2', 'char-1']);
+
+		expect(uiStore.newChatStep).toBe('character');
+		expect(uiStore.newChatGroupMode).toBe(true);
+		expect(uiStore.newChatCharacterIds).toEqual(['char-1', 'char-2']);
+		expect(uiStore.newChatCharacterId).toBeNull();
+		expect(uiStore.newChatAddChatId).toBeNull();
+		expect(uiStore.libraryOpen).toBe(true);
+		expect(uiStore.libraryTab).toBe('characters');
+	});
+
+	test('startNewChat clears a previous group flow', () => {
+		uiStore.startGroupChat(['char-1', 'char-2']);
+
+		uiStore.startNewChat();
+
+		expect(uiStore.newChatGroupMode).toBe(false);
+		expect(uiStore.newChatCharacterIds).toEqual([]);
+		expect(uiStore.newChatCharacterId).toBeNull();
+	});
+
+	test('the Group chat option toggles the mode and clears picks when switching', () => {
+		uiStore.startNewChat();
+		uiStore.setNewChatGroupMode(true);
+		expect(uiStore.newChatGroupMode).toBe(true);
+		uiStore.toggleGroupCharacter('char-1');
+		uiStore.toggleGroupCharacter('char-2');
+		expect(uiStore.newChatCharacterIds).toEqual(['char-1', 'char-2']);
+
+		uiStore.setNewChatGroupMode(false);
+
+		expect(uiStore.newChatGroupMode).toBe(false);
+		expect(uiStore.newChatCharacterIds).toEqual([]);
+	});
+
+	test('group picks keep the click order and removal frees the slot', () => {
+		uiStore.startGroupChat();
+		uiStore.toggleGroupCharacter('c');
+		uiStore.toggleGroupCharacter('a');
+		uiStore.toggleGroupCharacter('b');
+		uiStore.toggleGroupCharacter('a');
+		uiStore.toggleGroupCharacter('a');
+
+		expect(uiStore.newChatCharacterIds).toEqual(['c', 'b', 'a']);
+	});
+
+	test('Next needs two different characters and advances to the persona step', () => {
+		uiStore.startGroupChat(['char-1']);
+		expect(uiStore.canAdvanceNewChatGroup).toBe(false);
+		uiStore.advanceNewChatGroup();
+		expect(uiStore.newChatStep).toBe('character');
+
+		uiStore.toggleGroupCharacter('char-2');
+		expect(uiStore.canAdvanceNewChatGroup).toBe(true);
+		uiStore.advanceNewChatGroup();
+
+		expect(uiStore.newChatStep).toBe('persona');
+		expect(uiStore.libraryTab).toBe('personas');
+		expect(uiStore.newChatCharacterIds).toEqual(['char-1', 'char-2']);
+	});
+
+	test('Back from persona keeps the group cast', () => {
+		uiStore.startGroupChat(['char-1', 'char-2']);
+		uiStore.advanceNewChatGroup();
+
+		uiStore.backNewChatStep();
+
+		expect(uiStore.newChatStep).toBe('character');
+		expect(uiStore.libraryTab).toBe('characters');
+		expect(uiStore.newChatGroupMode).toBe(true);
+		expect(uiStore.newChatCharacterIds).toEqual(['char-1', 'char-2']);
+	});
+
+	test('Back from persona keeps the single pick too', () => {
+		uiStore.startNewChat();
+		uiStore.advanceNewChat('char-1');
+
+		uiStore.backNewChatStep();
+
+		expect(uiStore.newChatStep).toBe('character');
+		expect(uiStore.newChatCharacterId).toBe('char-1');
+		expect(uiStore.newChatGroupMode).toBe(false);
+	});
+
+	test('a nav-blocker veto stops startGroupChat and Next', () => {
+		blockNavigation();
+		const pulseBefore = uiStore.guardPulse;
+
+		uiStore.startGroupChat(['char-1', 'char-2']);
+
+		expect(uiStore.newChatStep).toBeNull();
+		expect(uiStore.libraryOpen).toBe(false);
+		expect(uiStore.guardPulse).toBe(pulseBefore + 1);
+	});
+
+	test('cancel and Library close discard the group cast', () => {
+		uiStore.startGroupChat(['char-1', 'char-2']);
+		uiStore.advanceNewChatGroup();
+
+		uiStore.clearNewChat();
+		expect(uiStore.newChatGroupMode).toBe(false);
+		expect(uiStore.newChatCharacterIds).toEqual([]);
+
+		uiStore.startGroupChat(['char-1', 'char-2']);
+		uiStore.closeLibrary();
+		expect(uiStore.newChatGroupMode).toBe(false);
+		expect(uiStore.newChatCharacterIds).toEqual([]);
+	});
+});
+
+describe('add group character flow', () => {
+	test('addGroupCharacter opens the character picker for that chat', () => {
+		uiStore.libraryTab = 'lorebooks';
+
+		uiStore.addGroupCharacter('chat-1');
+
+		expect(uiStore.libraryOpen).toBe(true);
+		expect(uiStore.libraryTab).toBe('characters');
+		expect(uiStore.newChatStep).toBe('character');
+		expect(uiStore.newChatAddChatId).toBe('chat-1');
+		expect(uiStore.newChatGroupMode).toBe(true);
+		expect(uiStore.newChatCharacterIds).toEqual([]);
+	});
+
+	test('add picks toggle in order and stay separate from group creation', () => {
+		uiStore.addGroupCharacter('chat-1');
+		uiStore.toggleGroupCharacter('char-3');
+		uiStore.toggleGroupCharacter('char-4');
+		expect(uiStore.newChatCharacterIds).toEqual(['char-3', 'char-4']);
+		expect(uiStore.canAdvanceNewChatGroup).toBe(false);
+		uiStore.advanceNewChatGroup();
+		expect(uiStore.newChatStep).toBe('character');
+
+		uiStore.setNewChatGroupMode(false);
+		expect(uiStore.newChatGroupMode).toBe(true);
+	});
+
+	test('leaving Characters abandons add mode, and close/cancel clears it', () => {
+		uiStore.addGroupCharacter('chat-1');
+		uiStore.setLibraryTab('personas');
+		expect(uiStore.newChatAddChatId).toBeNull();
+		expect(uiStore.newChatStep).toBeNull();
+
+		uiStore.addGroupCharacter('chat-1');
+		uiStore.closeLibrary();
+		expect(uiStore.newChatAddChatId).toBeNull();
+		expect(uiStore.newChatGroupMode).toBe(false);
+	});
+
+	test('a nav-blocker veto stops addGroupCharacter', () => {
+		blockNavigation();
+
+		uiStore.addGroupCharacter('chat-1');
+
+		expect(uiStore.newChatAddChatId).toBeNull();
+		expect(uiStore.libraryOpen).toBe(false);
+	});
+});
+
 describe('cancel edges', () => {
 	test('clearNewChat ends the flow without touching the panel', () => {
 		uiStore.startNewChat();

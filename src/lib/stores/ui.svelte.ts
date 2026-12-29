@@ -108,6 +108,11 @@ class UiStore {
 	// is held here between the steps.
 	newChatStep = $state<'character' | 'persona' | null>(null);
 	newChatCharacterId = $state<string | null>(null);
+	// Group chat creation runs the same two steps, with ordered character picks held
+	// across filtering. Add-character reuses the character picker for an existing group.
+	newChatGroupMode = $state(false);
+	newChatCharacterIds = $state<string[]>([]);
+	newChatAddChatId = $state<string | null>(null);
 
 	// Navigation guard. A panel can register a blocker that vetoes leaving it while
 	// it has unfinished business: the Library uses it to trap an unsaved brand-new
@@ -238,6 +243,45 @@ class UiStore {
 		this.openLibrary(flushFn);
 		this.newChatStep = 'character';
 		this.newChatCharacterId = null;
+		this.newChatGroupMode = false;
+		this.newChatCharacterIds = [];
+		this.newChatAddChatId = null;
+	}
+
+	/** Begin group-chat creation: same character/persona flow, with ordered picks and
+	 *  the option to start from characters already chosen elsewhere. */
+	startGroupChat(characterIds: string[] = [], flushFn?: () => void) {
+		if (this.navBlocked()) return;
+		if (this.libraryTab !== 'characters') {
+			flushFn?.();
+			this.libraryTab = 'characters';
+		}
+		this.openEditor(null, null);
+		this.openLibrary(flushFn);
+		this.newChatStep = 'character';
+		this.newChatCharacterId = null;
+		this.newChatGroupMode = true;
+		this.newChatCharacterIds = [
+			...new Set(characterIds.filter((id) => typeof id === 'string' && id.length > 0))
+		];
+		this.newChatAddChatId = null;
+	}
+
+	/** Open the Library picker to add characters to an existing group. */
+	addGroupCharacter(chatId: string, flushFn?: () => void) {
+		if (this.navBlocked()) return;
+		if (!chatId) return;
+		if (this.libraryTab !== 'characters') {
+			flushFn?.();
+			this.libraryTab = 'characters';
+		}
+		this.openEditor(null, null);
+		this.openLibrary(flushFn);
+		this.newChatStep = 'character';
+		this.newChatCharacterId = null;
+		this.newChatGroupMode = true;
+		this.newChatCharacterIds = [];
+		this.newChatAddChatId = chatId;
 	}
 
 	/** Step 2 of the New chat flow: lock in the character pick, flip to Personas. */
@@ -249,15 +293,75 @@ class UiStore {
 		this.openEditor(null, null);
 	}
 
+	/** Turn group creation on or off during the character step. Picks belong to the mode,
+	 *  so switching clears them rather than carrying a group cast into a single chat. */
+	setNewChatGroupMode(on: boolean) {
+		if (this.newChatStep !== 'character' || this.newChatAddChatId) return;
+		if (this.newChatGroupMode === on) return;
+		this.newChatGroupMode = on;
+		this.newChatCharacterIds = [];
+		if (on && this.newChatCharacterId) {
+			this.newChatCharacterIds = [this.newChatCharacterId];
+			this.newChatCharacterId = null;
+		}
+	}
+
+	toggleNewChatGroupMode() {
+		this.setNewChatGroupMode(!this.newChatGroupMode);
+	}
+
+	/** Toggle one character in the ordered group pick. Order is the order picked. */
+	toggleGroupCharacter(characterId: string) {
+		if (this.newChatStep !== 'character' || !this.newChatGroupMode || !characterId) return;
+		this.newChatCharacterIds = this.newChatCharacterIds.includes(characterId)
+			? this.newChatCharacterIds.filter((id) => id !== characterId)
+			: [...this.newChatCharacterIds, characterId];
+	}
+
+	get canAdvanceNewChatGroup(): boolean {
+		return (
+			this.newChatStep === 'character' &&
+			this.newChatGroupMode &&
+			!this.newChatAddChatId &&
+			this.newChatCharacterIds.length >= 2
+		);
+	}
+
+	/** Step 2 for group creation: requires at least two distinct characters. */
+	advanceNewChatGroup() {
+		if (this.navBlocked()) return;
+		if (!this.canAdvanceNewChatGroup) return;
+		this.newChatStep = 'persona';
+		this.libraryTab = 'personas';
+		this.openEditor(null, null);
+	}
+
+	/** Back from the persona step keeps the character or cast pick. */
+	backNewChatStep() {
+		if (this.navBlocked()) return;
+		if (this.newChatStep !== 'persona') return;
+		this.newChatStep = 'character';
+		this.libraryTab = 'characters';
+		this.openEditor(null, null);
+	}
+
 	/** End the New chat flow, completion and cancel alike. */
 	clearNewChat() {
 		this.newChatStep = null;
 		this.newChatCharacterId = null;
+		this.newChatGroupMode = false;
+		this.newChatCharacterIds = [];
+		this.newChatAddChatId = null;
 	}
 
 	/** The flow's two steps ARE two shelves, so reaching any other one ends it: its banner over
-	 *  a list with no persona to pick is a step nobody can take and no way to leave it. */
+	 *  a list with no persona to pick is a step nobody can take and no way to leave it. Add
+	 *  mode has no persona step at all, so it ends on any shelf but Characters. */
 	private endFlowOffShelf(tab: LibraryTab) {
+		if (this.newChatAddChatId) {
+			if (tab !== 'characters') this.clearNewChat();
+			return;
+		}
 		if (this.newChatStep && tab !== 'characters' && tab !== 'personas') this.clearNewChat();
 	}
 
@@ -354,6 +458,18 @@ class UiStore {
 
 	toggleSettingsLock() {
 		this.settingsLocked = !this.settingsLocked;
+	}
+
+	// Composer popovers (speaker list, setup panel) ask the floating assistant to step aside
+	// while open, so its launcher cannot cover their buttons at phone widths.
+	composerPopoversOpen = $state(0);
+
+	holdComposerPopover() {
+		this.composerPopoversOpen += 1;
+	}
+
+	releaseComposerPopover() {
+		this.composerPopoversOpen = Math.max(0, this.composerPopoversOpen - 1);
 	}
 
 	// The Chungus Assistant floats above everything, so opening/closing it touches no other

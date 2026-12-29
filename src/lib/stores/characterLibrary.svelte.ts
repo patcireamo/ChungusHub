@@ -23,6 +23,7 @@ import {
 	type PortraitFocus
 } from '$lib/utils/portrait-focus';
 import { findLabelConflict, normalizeSpriteLabel, resolveDefaultSprite } from '$lib/utils/sprites';
+import type { Chat } from '$lib/types/chat';
 
 /** What a caller may change about an entry's data in one go. Traits are patched field by
  *  field (the editor sends one), everything else is replaced whole. */
@@ -34,6 +35,25 @@ export interface LibraryEntryUsage {
 	chatCount: number;
 	castCount: number;
 	chatIds: string[];
+}
+
+/** Every character a chat casts: the single bound character or the group's members. */
+export function chatCharacterIds(chat: Pick<Chat, 'characterId' | 'groupMembers'>): string[] {
+	const ids = chat.characterId ? [chat.characterId] : [];
+	for (const member of chat.groupMembers ?? []) {
+		if (!ids.includes(member.characterId)) ids.push(member.characterId);
+	}
+	return ids;
+}
+
+export function chatHasCharacter(
+	chat: Pick<Chat, 'characterId' | 'groupMembers'>,
+	characterId: string
+): boolean {
+	return (
+		chat.characterId === characterId ||
+		(chat.groupMembers ?? []).some((member) => member.characterId === characterId)
+	);
 }
 
 export interface ResolvedLibraryEntity {
@@ -843,13 +863,20 @@ class CharacterLibraryStore {
 		return version.data;
 	}
 
-	/** chatId-count per version of an entry. Drives delete guards and menu labels. */
+	/** Binding count per version of an entry (single chats and group memberships).
+	 *  Drives delete guards and menu labels. */
 	async versionUsage(entryId: string): Promise<Record<string, number>> {
 		const chats = await db.getAllChats();
 		const out: Record<string, number> = {};
+		const bump = (versionId: string | null | undefined) => {
+			if (!versionId) return;
+			out[versionId] = (out[versionId] ?? 0) + 1;
+		};
 		for (const chat of chats) {
-			if (chat.characterId !== entryId || !chat.characterVersionId) continue;
-			out[chat.characterVersionId] = (out[chat.characterVersionId] ?? 0) + 1;
+			if (chat.characterId === entryId) bump(chat.characterVersionId);
+			for (const member of chat.groupMembers ?? []) {
+				if (member.characterId === entryId) bump(member.characterVersionId);
+			}
 		}
 		return out;
 	}
@@ -932,7 +959,7 @@ class CharacterLibraryStore {
 		const pinned = usage[versionId] ?? 0;
 		if (pinned > 0) {
 			throw new Error(
-				`${pinned} chat${pinned === 1 ? ' is' : 's are'} pinned to "${version.name}". Repin ${pinned === 1 ? 'it' : 'them'} first.`
+				`${pinned} binding${pinned === 1 ? ' is' : 's are'} pinned to "${version.name}". Repin ${pinned === 1 ? 'it' : 'them'} first.`
 			);
 		}
 		const entry = this.getEntryById(version.entryId);
@@ -951,13 +978,27 @@ class CharacterLibraryStore {
 
 	// ==================== Usage / Lorebook ====================
 
-	/** How many chats are bound to this entry as their character. */
+	/** How many chats cast this entry, directly or as a group member. */
 	async getEntryUsage(id: string): Promise<LibraryEntryUsage> {
 		const chats = await db.getAllChats();
-		const chatIds = chats.filter((chat) => chat.characterId === id).map((chat) => chat.id);
+		const chatIds: string[] = [];
+		let castCount = 0;
+		for (const chat of chats) {
+			let bound = false;
+			if (chat.characterId === id) {
+				bound = true;
+				castCount += 1;
+			}
+			for (const member of chat.groupMembers ?? []) {
+				if (member.characterId !== id) continue;
+				bound = true;
+				castCount += 1;
+			}
+			if (bound) chatIds.push(chat.id);
+		}
 		return {
 			chatCount: chatIds.length,
-			castCount: chatIds.length,
+			castCount,
 			chatIds
 		};
 	}
@@ -1010,29 +1051,38 @@ class CharacterLibraryStore {
 		const idSet = new Set(ids);
 		const chats = await db.getAllChats();
 		const bound = new Set<string>();
-		let chatCount = 0;
+		const hitChats = new Set<string>();
 		for (const chat of chats) {
 			if (chat.characterId && idSet.has(chat.characterId)) {
 				bound.add(chat.characterId);
-				chatCount++;
+				hitChats.add(chat.id);
+			}
+			for (const member of chat.groupMembers ?? []) {
+				if (!idSet.has(member.characterId)) continue;
+				bound.add(member.characterId);
+				hitChats.add(chat.id);
 			}
 		}
-		return { boundCount: bound.size, chatCount };
+		return { boundCount: bound.size, chatCount: hitChats.size };
 	}
 
-	/** Returns the ids of chats that were unbound, so the caller can mirror it in memory. */
+	/** Returns the ids of chats whose cast changed (direct bindings and group memberships),
+	 *  so the caller can mirror it in memory. */
 	async deleteEntries(ids: string[]): Promise<string[]> {
 		if (ids.length === 0) return [];
 		const idSet = new Set(ids);
 
-		// Unbind every chat pointing at any of the deleted characters in one sweep.
+		// Unbind every single-character chat pointing at a deleted character; group
+		// memberships are detached by the server delete and mirrored from the returned ids.
 		const chats = await db.getAllChats();
-		const unboundChatIds: string[] = [];
+		const affectedChatIds = new Set<string>();
 		for (const chat of chats) {
-			if (chat.characterId && idSet.has(chat.characterId)) {
+			const direct = !!chat.characterId && idSet.has(chat.characterId);
+			if (direct) {
 				await db.updateChat({ id: chat.id, characterId: null, characterVersionId: null });
-				unboundChatIds.push(chat.id);
 			}
+			const inGroup = (chat.groupMembers ?? []).some((member) => idSet.has(member.characterId));
+			if (direct || inGroup) affectedChatIds.add(chat.id);
 		}
 
 		for (const id of ids) {
@@ -1051,7 +1101,7 @@ class CharacterLibraryStore {
 
 		this._entries = this._entries.filter((entry) => !idSet.has(entry.id));
 		this._versions = this._versions.filter((v) => !idSet.has(v.entryId));
-		return unboundChatIds;
+		return [...affectedChatIds];
 	}
 
 	async setFavoriteMany(ids: string[], isFavorite: boolean): Promise<void> {

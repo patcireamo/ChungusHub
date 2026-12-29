@@ -2,6 +2,8 @@
 	import Icon, { type IconName } from '$lib/components/ui/Icon.svelte';
 	import { uiStore } from '$lib/stores/ui.svelte';
 	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
+	import { chatStore } from '$lib/stores/chat.svelte';
+	import { toastStore } from '$lib/stores/toast.svelte';
 	import { lorebookStore } from '$lib/lorebook/store.svelte';
 	import CharacterLibraryView from './CharacterLibraryView.svelte';
 	import PersonasView from './PersonasView.svelte';
@@ -30,6 +32,64 @@
 			characterLibraryStore.entries.find((e) => e.id === id)?.identity.name?.trim() || null
 		);
 	});
+	let flowGroupNames = $derived.by(() => {
+		const names = uiStore.newChatCharacterIds
+			.map((id) => characterLibraryStore.entries.find((e) => e.id === id)?.identity.name?.trim())
+			.filter((name): name is string => !!name);
+		if (names.length === 0) return null;
+		return names.length > 2 ? `${names.slice(0, 2).join(', ')} +${names.length - 2}` : names.join(', ');
+	});
+	let flowAddChat = $derived(
+		uiStore.newChatAddChatId
+			? (chatStore.chats.find((chat) => chat.id === uiStore.newChatAddChatId) ?? null)
+			: null
+	);
+	let flowCanNext = $derived(
+		uiStore.newChatGroupMode &&
+			!uiStore.newChatAddChatId &&
+			uiStore.newChatCharacterIds.length >= 2
+	);
+	let flowCanAdd = $derived(
+		!!uiStore.newChatAddChatId && uiStore.newChatCharacterIds.length > 0
+	);
+
+	async function confirmAdd() {
+		const chatId = uiStore.newChatAddChatId;
+		if (!chatId) return;
+		const chat = chatStore.chats.find((candidate) => candidate.id === chatId);
+		if (!chat) {
+			uiStore.clearNewChat();
+			toastStore.error('That chat no longer exists.');
+			return;
+		}
+		const current = chat.groupMembers ?? [];
+		const known = new Set(current.map((member) => member.characterId));
+		const additions = uiStore.newChatCharacterIds.filter((id) => !known.has(id));
+		if (additions.length === 0) {
+			uiStore.closeLibrary();
+			return;
+		}
+		const members = [
+			...current.map((member) => ({
+				characterId: member.characterId,
+				characterVersionId: member.characterVersionId,
+				muted: member.muted
+			})),
+			...additions.map((characterId) => ({ characterId, muted: false }))
+		];
+		try {
+			await chatStore.updateGroup(
+				chatId,
+				chat.groupRev ?? 0,
+				chat.groupMode ?? 'rotate',
+				members
+			);
+		} catch (error) {
+			toastStore.failed('add characters to that group', error);
+			return;
+		}
+		uiStore.closeLibrary();
+	}
 </script>
 
 <div class="library-host flex flex-col h-full overflow-hidden">
@@ -37,14 +97,64 @@
 		<div class="library-flow" role="status">
 			<Icon name="sparkles" class="w-4 h-4" />
 			<span class="library-flow-text">
-				{#if flowStep === 'character'}
-					New chat: choose a character
+				{#if uiStore.newChatAddChatId}
+					Add character to {flowAddChat?.title ?? 'group'}
+				{:else if flowStep === 'character'}
+					{#if uiStore.newChatGroupMode}
+						New group chat: choose at least two characters
+					{:else}
+						New chat: choose a character
+					{/if}
+				{:else if uiStore.newChatGroupMode}
+					{#if flowGroupNames}
+						New group chat ({flowGroupNames}): choose your persona
+					{:else}
+						New group chat: choose your persona
+					{/if}
 				{:else if flowCharacterName}
 					New chat with {flowCharacterName}: choose your persona
 				{:else}
 					New chat: choose your persona
 				{/if}
 			</span>
+			<div class="library-flow-ops">
+				{#if flowStep === 'character' && !uiStore.newChatAddChatId}
+					<button
+						type="button"
+						class="library-flow-btn"
+						class:is-active={uiStore.newChatGroupMode}
+						aria-pressed={uiStore.newChatGroupMode}
+						onclick={() => uiStore.toggleNewChatGroupMode()}
+					>
+						Group chat
+					</button>
+				{/if}
+				{#if flowStep === 'persona'}
+					<button type="button" class="library-flow-btn" onclick={() => uiStore.backNewChatStep()}>
+						Back
+					</button>
+				{/if}
+				{#if flowStep === 'character' && uiStore.newChatGroupMode && !uiStore.newChatAddChatId}
+					<button
+						type="button"
+						class="library-flow-btn library-flow-primary"
+						disabled={!flowCanNext}
+						onclick={() => uiStore.advanceNewChatGroup()}
+					>
+						Next ({uiStore.newChatCharacterIds.length})
+					</button>
+				{/if}
+				{#if flowStep === 'character' && uiStore.newChatAddChatId}
+					<button
+						type="button"
+						class="library-flow-btn library-flow-primary"
+						disabled={!flowCanAdd}
+						onclick={confirmAdd}
+					>
+						Add ({uiStore.newChatCharacterIds.length})
+					</button>
+				{/if}
+			</div>
 			<button
 				type="button"
 				class="library-flow-cancel"
@@ -99,7 +209,8 @@
 		flex-shrink: 0;
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
+		flex-wrap: wrap;
+		gap: 0.35rem 0.5rem;
 		padding: 0.5rem 0.75rem;
 		border-bottom: 1px solid color-mix(in srgb, var(--color-accent) 25%, transparent);
 		background: color-mix(in srgb, var(--color-accent) 10%, transparent);
@@ -110,11 +221,63 @@
 	}
 
 	.library-flow-text {
-		flex: 1;
+		flex: 1 1 7rem;
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.library-flow-ops {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: 0.3rem;
+		margin-left: auto;
+	}
+
+	.library-flow-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 1.65rem;
+		padding: 0 0.5rem;
+		border: 1px solid color-mix(in srgb, var(--color-accent) 35%, transparent);
+		border-radius: var(--radius-md);
+		background: color-mix(in srgb, var(--color-bg-primary) 55%, transparent);
+		color: var(--color-accent);
+		font-family: var(--font-ui);
+		font-size: 0.72rem;
+		font-weight: 620;
+		white-space: nowrap;
+		cursor: pointer;
+		transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+	}
+
+	.library-flow-btn:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+	}
+
+	.library-flow-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.library-flow-btn.is-active {
+		background: color-mix(in srgb, var(--color-accent) 18%, transparent);
+		border-color: color-mix(in srgb, var(--color-accent) 55%, transparent);
+	}
+
+	.library-flow-primary {
+		background: var(--color-accent);
+		border-color: var(--color-accent);
+		color: var(--color-on-accent);
+	}
+
+	.library-flow-primary:hover:not(:disabled) {
+		background: var(--color-accent);
+		filter: brightness(1.08);
 	}
 
 	.library-flow-cancel {

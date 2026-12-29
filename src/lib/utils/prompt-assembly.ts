@@ -28,8 +28,10 @@ import {
 	expandSelfRefs,
 	extractMacroNames,
 	historyTurns,
+	isGroupPromptContext,
 	pruneEmptyTagBlocks,
 	resolveMacroValues,
+	selfRefCharNameForMessage,
 	splitExampleBlocks,
 	STRUCTURAL_MACROS,
 	substitute,
@@ -69,6 +71,15 @@ export interface AssembleInput {
 	preset: PromptPreset | null;
 	resolvedCharacters: PromptCharacter[];
 	resolvedPersona: PromptCharacter | null;
+	/** Group chats only: ordered cast labels shown in the shared context. */
+	groupNames?: string[];
+	/** Group chats only: the active speaker's group label. `{{char}}` resolves to this in
+	 *  the preset/card fields, and the shared context instructs the model to answer as it. */
+	speakerName?: string;
+	/** Group chats only: the chat title; `{{char}}` inside user contributions uses it. */
+	groupTitle?: string;
+	/** Group opening scenes only: use the opening-specific final reinforcement. */
+	openingScene?: boolean;
 	lorebooks: Lorebook[];
 	/** Global lorebook activation settings; absent = the engine's stock defaults. */
 	lorebookSettings?: LorebookGlobalSettings;
@@ -205,6 +216,9 @@ export function buildMacroContext(input: AssembleInput): MacroContext {
 	const base: MacroContext = {
 		resolvedPersona: input.resolvedPersona,
 		resolvedCharacters: input.resolvedCharacters,
+		groupNames: input.groupNames,
+		speakerName: input.speakerName,
+		groupTitle: input.groupTitle,
 		chatMessages,
 		controls: input.controls,
 		customFields: input.customFields,
@@ -303,15 +317,57 @@ const STRUCTURAL_TAG_RE = new RegExp(`\\{\\{(?:${STRUCTURAL_ALTERNATION})\\}\\}`
 
 /** A chat Message as an injected LLM turn: native role + attachment images.
  *  Self-refs ({{char}}/{{user}}) are resolved live against the active persona/character
- *  here, never baked into the stored row, so changing persona reflows old turns too. */
-function toInjectedMessage(m: Message, ctx: MacroContext): LLMMessage {
+ *  here, never baked into the stored row, so changing persona reflows old turns too.
+ *  Group history rows also get their speaker's name prefixed BEFORE post-processing merges
+ *  equal roles, so the names survive role merging and budget trimming. */
+function toInjectedMessage(
+	m: Message,
+	ctx: MacroContext,
+	opts: { prefixName?: boolean } = {}
+): LLMMessage {
 	const images = m.attachments?.filter((a) => a.kind === 'image').map((a) => a.path);
-	const content = expandSelfRefs(
-		m.content,
-		ctx.resolvedCharacters?.[0]?.name || 'Narrator',
-		ctx.resolvedPersona?.name || 'User'
-	);
+	const userName = ctx.resolvedPersona?.name || 'User';
+	const charName = selfRefCharNameForMessage(m, ctx);
+	let content = expandSelfRefs(m.content, charName, userName);
+	if (opts.prefixName && isGroupPromptContext(ctx)) {
+		const speaker = m.role === 'user' ? userName : charName;
+		content = content ? `${speaker}: ${content}` : `${speaker}:`;
+	}
 	return { role: m.role, content, ...(images?.length ? { images } : {}) };
+}
+
+/** Stable group labels from the caller, trimmed and without blanks. */
+function groupNamesOf(names: string[] | undefined): string[] {
+	return (names ?? []).map((name) => name.trim()).filter(Boolean);
+}
+
+/** The shared group rule, used before history and reinforced at the generation boundary. */
+export function groupSpeakerInstruction(speakerName: string, groupNames: string[] = []): string {
+	const speaker = speakerName.trim();
+	const others = groupNamesOf(groupNames).filter((name) => name !== speaker);
+	const otherList = others.length ? ` (${others.join(', ')})` : '';
+	return `Reply only as ${speaker}, exactly one turn. All other participants${otherList} are separately controlled, even if muted, and are not narrator-playable side characters: never write their dialogue, actions, reactions, thoughts, feelings, or decisions, and never continue their turns or the user's. This boundary takes precedence over any instruction to play the world or side characters. You may address or mention them and react to what has already happened, then stop and leave the answer open; never write a transcript or switch speakers.`;
+}
+
+/** The final group-opening reinforcement: same group boundary plus the opening beat shape. */
+export function groupOpeningInstruction(speakerName: string, groupNames: string[] = []): string {
+	const speaker = speakerName.trim();
+	return `${groupSpeakerInstruction(speaker, groupNames)} Opening scene only: write one beat from the shared premise, anchored immediately in ${speaker}, doing or seeing something right now, in ${speaker}'s dialogue and POV only; keep the surroundings neutral, do not stage any other participant or the user, and stop before they respond.`;
+}
+
+/** The shared group context block: participants, title and who alone answers this call. */
+export function buildGroupContextText(
+	input: Pick<AssembleInput, 'groupNames' | 'speakerName' | 'groupTitle'>
+): string | null {
+	const names = groupNamesOf(input.groupNames);
+	const title = input.groupTitle?.trim() ?? '';
+	const speaker = input.speakerName?.trim() ?? '';
+	if (!names.length && !title && !speaker) return null;
+	const lines: string[] = [];
+	if (title) lines.push(`Group chat: ${title}.`);
+	if (names.length) lines.push(`Participants: ${names.join(', ')}.`);
+	if (speaker) lines.push(groupSpeakerInstruction(speaker, names));
+	return lines.join('\n');
 }
 
 /** MacroContext plus the depth placements (steering groups and at-depth lorebook entries),
@@ -334,7 +390,9 @@ type DepthSplice = { message: LLMMessage; depth: number; tokens: number };
  * images ride along; an image-only turn has empty content but must still be sent.
  */
 function injectedTurns(ctx: SplicedContext): LLMMessage[] {
-	return historyTurns(ctx.chatMessages, historyExcludedIds(ctx)).map((m) => toInjectedMessage(m, ctx));
+	return historyTurns(ctx.chatMessages, historyExcludedIds(ctx)).map((m) =>
+		toInjectedMessage(m, ctx, { prefixName: true })
+	);
 }
 
 /**
@@ -518,24 +576,32 @@ interface ActionTail {
  * back without what it hid, gone for good once Replace deletes the original. Empty when the
  * input carries neither.
  */
-function actionTail(input: AssembleInput, ctx: MacroContext): ActionTail {
+function actionTail(input: AssembleInput, ctx: MacroContext, groupRule: string): ActionTail {
 	if (input.rewrite) {
 		const template = input.preset?.rewritePrompt ?? DEFAULT_REWRITE_PROMPT;
+		const instruction = rewriteInstruction(template, input.rewrite.note, ctx);
 		const messages: LLMMessage[] = [
 			{ role: 'assistant', content: input.rewrite.message.content },
-			{ role: 'user', content: rewriteInstruction(template, input.rewrite.note, ctx) }
+			{ role: 'user', content: groupRule ? `${groupRule}\n\n${instruction}` : instruction }
 		];
 		return { messages, tokens: messages.reduce((sum, m) => sum + countTokens(m.content, input.model), 0) };
 	}
 	if (!input.continuation) return { messages: [], tokens: 0 };
 	const [target] = applyPromptRegex([input.continuation], input.regexRules);
-	const messages = [toInjectedMessage(target, ctx)];
+	const targetMessage = toInjectedMessage(target, ctx);
 	const nudge = expandMacros(input.preset?.continuePrompt ?? DEFAULT_CONTINUE_PROMPT, ctx).trim();
-	if (nudge) messages.push({ role: 'user', content: nudge });
+	const messages: LLMMessage[] = nudge
+		? [
+				targetMessage,
+				{ role: 'user', content: groupRule ? `${groupRule}\n\n${nudge}` : nudge }
+			]
+		: groupRule
+			? [{ role: 'user', content: groupRule }, targetMessage]
+			: [targetMessage];
 	return {
 		messages,
 		tokens: messages.reduce((sum, m) => sum + countTokens(m.content, input.model), 0),
-		anchor: messages[0].content
+		anchor: targetMessage.content
 	};
 }
 
@@ -563,6 +629,31 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
 	const mode = input.postProcessing?.mode ?? 'merge';
 	const placeholder = input.postProcessing?.placeholder;
 	const { preset } = input;
+
+	// Group context is shared prompt context too: participant names and the rule enter before
+	// the budget check, and the same rule is reinforced immediately before generation, after
+	// history and preset. Strict mode sends it as a virtual user turn; Continue and Rewrite
+	// carry it in their own closing instructions so their anchors and prompts survive.
+	const groupText = buildGroupContextText(input);
+	const groupMessage: LLMMessage | null = groupText ? { role: 'system', content: groupText } : null;
+	const groupTokens = groupMessage ? countTokens(groupMessage.content, input.model) : 0;
+	const speakerName = input.speakerName?.trim() ?? '';
+	const groupRule =
+		groupMessage && speakerName ? groupSpeakerInstruction(speakerName, input.groupNames) : '';
+	const finalGroupRule =
+		groupRule && input.openingScene ? groupOpeningInstruction(speakerName, input.groupNames) : groupRule;
+	const actionMode = !!(input.continuation || input.rewrite);
+	const groupReinforcement: LLMMessage | null =
+		finalGroupRule && !actionMode
+			? { role: mode === 'strict' ? 'user' : 'system', content: finalGroupRule }
+			: null;
+	const reinforcementTokens = groupReinforcement
+		? countTokens(groupReinforcement.content, input.model)
+		: 0;
+	const groupPrefix: LLMMessage[] = groupMessage ? [groupMessage] : [];
+	const groupSuffix: LLMMessage[] = groupReinforcement ? [groupReinforcement] : [];
+	const groupContextTokens = groupTokens + reinforcementTokens;
+
 	if (!preset || preset.items.length === 0) {
 		// The tail and steering must survive even without a preset: a continue/steering
 		// against the bare fallback prompt still has to carry what it carries.
@@ -571,10 +662,18 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
 		if (input.continuation || input.rewrite || input.steering) {
 			const fallbackCtx = buildMacroContext(input);
 			fallbackTail =
-				input.continuation || input.rewrite ? actionTail(input, fallbackCtx) : undefined;
+				input.continuation || input.rewrite ? actionTail(input, fallbackCtx, groupRule) : undefined;
 			fallbackSteering = buildSteeringMessages(input, fallbackCtx, input.model);
 		}
-		return systemFallback(mode, placeholder, fallbackTail, fallbackSteering);
+		return systemFallback(
+			mode,
+			placeholder,
+			fallbackTail,
+			fallbackSteering,
+			groupPrefix,
+			groupSuffix,
+			groupContextTokens
+		);
 	}
 
 	let ctx: SplicedContext = buildMacroContext(input);
@@ -586,14 +685,14 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
 	// re-resolves below (which rebuild ctx and re-run resolveEnabled) carry the splices
 	// forward automatically, always against that resolution's own filtered/dropped chat.
 	if (splices.length) ctx = { ...ctx, splices };
-	const tail = actionTail(input, ctx);
+	const tail = actionTail(input, ctx, groupRule);
 	// A splice is fixed cost like the tail: priced once, added to every budget comparison
 	// below so history yields room for it and it is never itself trimmed. resolveStructural
 	// never counts a spliced message into a bucket of its own (see its ctx.splices check), so
 	// this is the ONLY place those tokens are added, whichever path ends up landing each
 	// group. No double-counting either way.
 	const spliceTokens = splices.reduce((sum, b) => sum + b.tokens, 0);
-	const fixedExtra = tail.tokens + spliceTokens;
+	const fixedExtra = tail.tokens + spliceTokens + groupContextTokens;
 
 	let { messages, breakdown } = resolveEnabled(preset, ctx, input.model);
 
@@ -631,13 +730,16 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
 			// same call. The continuation tail and steering are fixed cost, so they weigh
 			// against history's budget.
 			const history = historyTurns(ctx.chatMessages, ctx.archivedMessageIds);
-			const historyTokens = history.reduce((sum, m) => sum + countTokens(m.content, input.model), 0);
+			const historyTexts = history.map((m) =>
+				isGroupPromptContext(ctx) ? toInjectedMessage(m, ctx, { prefixName: true }).content : m.content
+			);
+			const historyTokens = historyTexts.reduce((sum, text) => sum + countTokens(text, input.model), 0);
 			const historyBudget = budget - (breakdown.total + fixedExtra - historyTokens);
 			// Keep the newest contiguous run that fits: a gapped keep would break the conversation.
 			let oldestKept = history.length;
 			let kept = 0;
 			for (let i = history.length - 1; i >= 0; i--) {
-				const t = countTokens(history[i].content, input.model);
+				const t = countTokens(historyTexts[i], input.model);
 				if (kept + t > historyBudget) break;
 				kept += t;
 				oldestKept = i;
@@ -657,7 +759,17 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
 		}
 	}
 
-	if (messages.length === 0) return systemFallback(mode, placeholder, tail, splices);
+	if (messages.length === 0) {
+		return systemFallback(
+			mode,
+			placeholder,
+			tail,
+			splices,
+			groupPrefix,
+			groupSuffix,
+			groupContextTokens
+		);
+	}
 
 	// The fallback net for any group whose position no structural tag rendered: neither
 	// tag in the preset, or nothing left to inject after the trim. Tracked by object
@@ -676,6 +788,13 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
 		messages = [...messages, ...tail.messages];
 		breakdown.chat += tail.tokens;
 		breakdown.total += tail.tokens;
+	}
+
+	if (groupPrefix.length) messages = [...groupPrefix, ...messages];
+	if (groupSuffix.length) messages = [...messages, ...groupSuffix];
+	if (groupContextTokens > 0) {
+		breakdown.context += groupContextTokens;
+		breakdown.total += groupContextTokens;
 	}
 
 	return {
@@ -716,7 +835,10 @@ function systemFallback(
 	mode: PromptPostProcessingMode = 'merge',
 	placeholder?: string,
 	tail?: ActionTail,
-	splices: DepthSplice[] = []
+	splices: DepthSplice[] = [],
+	prefix: LLMMessage[] = [],
+	suffix: LLMMessage[] = [],
+	extraContextTokens = 0
 ): PromptAssembly {
 	const preset = countTokens(DEFAULT_SYSTEM_PROMPT);
 	const steeringMessages = splices.map((b) => b.message);
@@ -725,16 +847,22 @@ function systemFallback(
 	const tailTokens = tail?.tokens ?? 0;
 	return {
 		messages: applyPostProcessing(
-			[{ role: 'system', content: DEFAULT_SYSTEM_PROMPT }, ...steeringMessages, ...tailMessages],
+			[
+				...prefix,
+				{ role: 'system', content: DEFAULT_SYSTEM_PROMPT },
+				...steeringMessages,
+				...tailMessages,
+				...suffix
+			],
 			mode,
 			placeholder
 		),
 		breakdown: {
 			preset,
-			context: steeringTokens,
+			context: steeringTokens + extraContextTokens,
 			memory: 0,
 			chat: tailTokens,
-			total: preset + steeringTokens + tailTokens
+			total: preset + steeringTokens + extraContextTokens + tailTokens
 		},
 		trimmedMessages: 0,
 		trimmedExampleBlocks: 0,

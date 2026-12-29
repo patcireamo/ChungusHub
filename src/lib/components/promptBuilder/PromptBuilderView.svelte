@@ -28,6 +28,8 @@
 	} from '$lib/utils/chat-setup';
 	import { presetService } from '$lib/services/presets.svelte';
 	import { chatStore } from '$lib/stores/chat.svelte';
+	import { messageStore } from '$lib/stores/messages.svelte';
+	import { groupMemberById, isGroupChat, orderedGroupMembers } from '$lib/utils/group-plan';
 	import { presetControlsStore } from '$lib/stores/presetControls.svelte';
 	import { regexRulesStore } from '$lib/stores/regex-rules.svelte';
 	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
@@ -106,21 +108,35 @@
 	// so a new field can't survive Save here and then vanish on the next unrelated edit.
 	const cloneForEdit = clonePreset;
 
-	// The active chat's bound character, for expanded token counting.
+	// The active chat's next speaker (a group's next planned cast member, or the bound single
+	// character), so the macro context and token numbers match what the next send resolves.
+	let activeChat = $derived(chatStore.activeChat);
+	let activeGroup = $derived(isGroupChat(activeChat));
+	let groupSpeakerId = $derived(activeGroup ? messageStore.groupPlan[0] ?? null : null);
+	let groupSpeaker = $derived(activeGroup && activeChat ? groupMemberById(activeChat, groupSpeakerId) : null);
+	let groupPromptFields = $derived(
+		activeGroup && activeChat
+			? {
+					groupNames: orderedGroupMembers(activeChat).map((member) => member.label),
+					speakerName: groupSpeaker?.label,
+					groupTitle: activeChat.title
+				}
+			: {}
+	);
 	let activeCharacterEntry = $derived.by(() => {
-		const cid = chatStore.activeChat?.characterId;
+		const cid = activeGroup ? groupSpeaker?.characterId ?? null : activeChat?.characterId ?? null;
 		if (!cid) return null;
 		return characterLibraryStore.entries.find((e) => e.id === cid && e.type === 'character') ?? null;
 	});
 
-	// The variant that chat plays against, not the library's active one: the numbers
-	// here claim to match what is actually sent, so they resolve the pin like the
+	// The variant that chat (or group speaker) plays against, not the library's active one:
+	// the numbers here claim to match what is actually sent, so they resolve the pin like the
 	// generation path and the composer meter do.
 	let activeCharacterData = $derived(
 		activeCharacterEntry
 			? characterLibraryStore.dataForVersion(
 					activeCharacterEntry,
-					chatStore.activeChat?.characterVersionId ?? null
+					activeGroup ? groupSpeaker?.characterVersionId ?? null : activeChat?.characterVersionId ?? null
 				)
 			: null
 	);
@@ -130,23 +146,24 @@
 	// match what is actually sent for the active chat: memory recall, chat history and
 	// auto-lorebook all included, instead of a separate approximation that drifts. The
 	// connection those numbers are counted in comes from the same resolver too.
-	let promptTarget = $derived(resolvePromptTarget(chatStore.activeChat));
-	let chatPersona = $derived(chatPersonaEntry(chatStore.activeChat));
+	let promptTarget = $derived(resolvePromptTarget(activeChat));
+	let chatPersona = $derived(chatPersonaEntry(activeChat));
 	let assembleInput = $derived<AssembleInput>({
 		preset: currentPreset,
 		resolvedPersona: toPromptCharacter(chatPersona),
 		resolvedCharacters: activeCharacterEntry && activeCharacterData
 			? [
 					{
-						name: activeCharacterEntry.identity.name,
+						name: activeGroup && groupSpeaker ? groupSpeaker.label : activeCharacterEntry.identity.name,
 						traits: activeCharacterData.traits
 					}
 				]
 			: [],
+		...groupPromptFields,
 		lorebooks: lorebookStore.booksForChat({
 			cards: [...(activeCharacterData?.lorebookIds ?? []), ...(chatPersona?.data.lorebookIds ?? [])],
-			chat: chatLorebookClaim(chatStore.activeChat),
-			muted: chatMutedLorebookClaim(chatStore.activeChat)
+			chat: chatLorebookClaim(activeChat),
+			muted: chatMutedLorebookClaim(activeChat)
 		}),
 		lorebookSettings: lorebookSettingsStore.settings,
 		controls: currentPreset?.controls ?? [],

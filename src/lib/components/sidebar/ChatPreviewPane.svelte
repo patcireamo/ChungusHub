@@ -9,22 +9,24 @@
 	 * this number and the row's can never look like a contradiction.
 	 */
 	import Icon from '$lib/components/ui/Icon.svelte';
+	import Spinner from '$lib/components/ui/Spinner.svelte';
 	import ChatAvatars from './ChatAvatars.svelte';
 	import type { Chat, ChatListStats, Message } from '$lib/types/chat';
 	import type { ChatCastMember } from '$lib/stores/chatCast.svelte';
 	import { db } from '$lib/services/database';
 	import { imageService } from '$lib/services/imageService';
-	import { expandSelfRefs } from '$lib/macros';
 	import { findActivePath } from '$lib/utils/message-tree';
 	import { portraitFocusStyle } from '$lib/utils/portrait-focus';
 	import { formatDate } from '$lib/utils/date';
 	import { truncate } from '$lib/utils/markdown';
+	import { isGroupChat } from '$lib/utils/group-plan';
+	import { buildDisplayMacroContext, expandDisplayMessage } from '$lib/utils/display-self-refs';
 
 	interface Props {
 		chat: Chat | null;
 		stats: ChatListStats | null;
-		/** The chat's cast: the bound character, for the header and assistant lines. */
-		character: ChatCastMember | null;
+		/** The chat's cast in order: one face for a single chat, every member for a group. */
+		cast: ChatCastMember[];
 		/** The persona the chat's newest user turn was written with. */
 		persona: ChatCastMember | null;
 		onOpen: () => void;
@@ -34,7 +36,7 @@
 		onDelete: () => void;
 	}
 
-	let { chat, stats, character, persona, onOpen, onRename, onDuplicate, onToggleFavorite, onDelete }: Props =
+	let { chat, stats, cast, persona, onOpen, onRename, onDuplicate, onToggleFavorite, onDelete }: Props =
 		$props();
 
 	/** Turns rendered per window. One press of the scrollbar shows the next batch. */
@@ -123,29 +125,54 @@
 	}
 
 	// Self-refs resolve live here exactly as they do in the chat itself (coupling #6 in
-	// architecture/chat-sessions.md): greetings are stored raw, so a preview that skipped this
-	// would show a literal {{user}} where the story shows a name. The persona is the
-	// CHAT's, not the app-wide active one: this is a look at someone else's story.
-	let selfRefChar = $derived(character?.name?.trim() || 'Story');
+	// architecture/chat-sessions.md): greeting slots stay raw, and in a group each turn uses
+	// its own speaker label while user turns use the group title. The persona is the CHAT's,
+	// not the app-wide active one: this is a look at someone else's story.
+	let selfRefChar = $derived(cast[0]?.name?.trim() || 'Story');
 	let selfRefUser = $derived(persona?.name?.trim() || 'You');
 
 	let speakerUrls = $state<Record<string, string | null>>({});
 	$effect(() => {
-		for (const member of [persona, character]) {
-			if (!member?.imageUrl || member.libraryEntryId in speakerUrls) continue;
+		const members = [...cast, ...(persona ? [persona] : [])];
+		for (const member of members) {
+			if (!member.imageUrl || member.libraryEntryId in speakerUrls) continue;
 			imageService.getThumbnailUrl(member.imageUrl).then((url) => {
 				speakerUrls = { ...speakerUrls, [member.libraryEntryId]: url };
 			});
 		}
 	});
 
+	function castMemberFor(characterId: string | null | undefined, label: string | null | undefined): ChatCastMember | null {
+		if (!characterId) return null;
+		const found = cast.find((member) => member.libraryEntryId === characterId);
+		if (found) return found;
+		return {
+			libraryEntryId: characterId,
+			name: label?.trim() || 'Missing character',
+			imageUrl: null
+		};
+	}
+
 	function speakerFor(message: Message): ChatCastMember | null {
-		return message.role === 'user' ? persona : character;
+		if (message.role === 'user') return persona;
+		if (chat && isGroupChat(chat)) {
+			return castMemberFor(message.speakerCharacterId, message.speakerName);
+		}
+		return cast[0] ?? null;
+	}
+
+	function speakerLabelFor(message: Message, speaker: ChatCastMember | null): string {
+		if (message.role === 'user') return persona?.name?.trim() || 'You';
+		if (chat && isGroupChat(chat)) {
+			return message.speakerName?.trim() || speaker?.name?.trim() || 'Assistant';
+		}
+		return speaker?.name?.trim() || selfRefChar;
 	}
 
 	/** Markdown flattened to one readable paragraph, since the preview is for scanning. */
-	function previewText(content: string): string {
-		const stripped = content
+	function previewText(message: Message): string {
+		const speaker = speakerFor(message);
+		const stripped = message.content
 			.replace(/```[\s\S]*?```/g, '[code block]')
 			.replace(/`[^`]+`/g, '[code]')
 			.replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -154,7 +181,14 @@
 			.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
 			.replace(/\n+/g, ' ')
 			.trim();
-		return truncate(expandSelfRefs(stripped, selfRefChar, selfRefUser), 260);
+		const context = buildDisplayMacroContext({
+			chat,
+			personaName: selfRefUser,
+			characterName: selfRefChar,
+			speakerCharacterId: message.speakerCharacterId,
+			speakerName: message.speakerName ?? speaker?.name ?? null
+		});
+		return truncate(expandDisplayMessage(stripped, message, context), 260);
 	}
 
 	let pathCount = $derived(stats?.path ?? 0);
@@ -164,8 +198,8 @@
 {#if chat}
 	<div class="preview">
 		<header class="preview-head">
-			{#if character}
-				<ChatAvatars members={[character]} size={38} max={1} />
+			{#if cast.length}
+				<ChatAvatars members={cast} size={38} max={3} />
 			{/if}
 			<div class="preview-head-text">
 				<h3 class="preview-title">{chat.title}</h3>
@@ -188,7 +222,7 @@
 		<div bind:this={scrollEl} class="preview-body chats-scroll panel-scroll" onscroll={handleScroll}>
 			{#if loading && messages.length === 0}
 				<div class="preview-state">
-					<div class="preview-spinner"></div>
+					<Spinner size="lg" label="Loading chat preview" />
 				</div>
 			{:else if messages.length === 0}
 				<div class="preview-state preview-state-empty">
@@ -215,10 +249,8 @@
 							{/if}
 						</div>
 						<div class="preview-turn-body">
-							<p class="preview-speaker">
-								{speaker?.name?.trim() || (message.role === 'user' ? 'You' : selfRefChar)}
-							</p>
-							<p class="preview-text">{previewText(message.content)}</p>
+							<p class="preview-speaker">{speakerLabelFor(message, speaker)}</p>
+							<p class="preview-text">{previewText(message)}</p>
 						</div>
 					</div>
 				{/each}
@@ -362,21 +394,6 @@
 		font-family: var(--font-ui);
 		font-size: 0.82rem;
 		color: var(--color-text-muted);
-	}
-
-	.preview-spinner {
-		width: 1.25rem;
-		height: 1.25rem;
-		border-radius: var(--radius-full);
-		border: 2px solid color-mix(in srgb, var(--color-accent) 30%, transparent);
-		border-top-color: var(--color-accent);
-		animation: preview-spin 700ms linear infinite;
-	}
-
-	@keyframes preview-spin {
-		to {
-			transform: rotate(360deg);
-		}
 	}
 
 	.preview-turn {

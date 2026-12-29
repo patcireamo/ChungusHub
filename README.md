@@ -76,6 +76,7 @@ ChungusHub is under active development. So there might be some rough edges. Plea
 - **Story Map:** see the whole tree on one canvas, name branches, mark one path as canon and jump into any turn.
 - **Composer:** per-chat drafts sync across devices, and input history recalls what you sent.
 - **Search:** find-in-chat searches every branch, and the chats panel finds and previews chats without opening them.
+- **Group chat:** several characters share one scene, replying in manual, rotation or round turn order, with per-member mute and steering notes per character.
 
 ### Chungus Assistant
 
@@ -108,7 +109,6 @@ ChungusHub is under active development. So there might be some rough edges. Plea
 - **Extension system:** third-party extensions communicate with the app through a versioned, permissioned API.
 - **Image generation:** scene and character art from inside the app.
 - **Text to speech:** spoken replies, so a scene can be listened to instead of read.
-- **Group chat:** several characters in one scene, taking turns.
 - **Visual novel mode:** a separate system that works nothing like normal character roleplay, turning a scene into a visual novel the model drives.
 
 ## On SillyTavern

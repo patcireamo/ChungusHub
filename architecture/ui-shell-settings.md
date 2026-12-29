@@ -108,6 +108,8 @@ The column shade is handed to the shell as an **opaque tone plus a strength appl
 
 The Connections page keeps the Model routing card above the connection list. That list defaults to four visible cards and exposes the rest through a local expand control. New and duplicated connections stay in the overview, auto-expand the list when needed, scroll into view, and pulse with the same shared accent ring/glow used by Assistant navigation.
 
+**Group chats** ([group-chats.md](group-chats.md)): creation uses the Library multi-select group mode and persona step; the chat UI adds the setup chip cast controls, speaker menu (`Next`, `Round`, `Reply now`), round progress, and stop-whole-round. Lists, previews, and search draw stacked group avatars with `+N`, and a character filter finds a group once per member. Group controls follow the existing keyboard, focus, and narrow-layout rules, announcing speaker changes once. The SillyTavern single-chat picker and folder import report detected group transcripts as refused rather than assigning them to one card.
+
 ## Before touching this
 
 - New user-facing message → pick a channel from the notification contract above BEFORE writing the sentence, and if it came out of a `catch`, name the act and hand it to `toastStore.failed`/`failureText`. A raw `Error.message` passed straight to `toastStore.error` is the exact shape this contract exists to keep out.

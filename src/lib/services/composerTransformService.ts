@@ -62,8 +62,13 @@ export function buildComposerTransformPrompt(params: ComposerTransformParams): L
 		kind,
 		filled,
 		chatMessages,
-		charName: ctx.resolvedCharacters?.[0]?.name || 'Narrator',
+		charName: ctx.resolvedCharacters?.[0]?.name || ctx.groupTitle?.trim() || 'Narrator',
 		userName: ctx.resolvedPersona?.name || 'User',
+		// Group chats: history keeps its speakers and group titles, but no active speaker is
+		// selected here. Impersonate writes the reader's turn, so a cast "reply only as X"
+		// instruction would contradict it and is never built.
+		groupNames: ctx.groupNames,
+		groupTitle: ctx.groupTitle,
 		postProcessing: {
 			mode: llmService.getPromptPostProcessing({ engine: kind }),
 			placeholder: llmService.getPromptPlaceholder({ engine: kind })

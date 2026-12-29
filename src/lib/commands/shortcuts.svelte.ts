@@ -29,6 +29,7 @@ import { composerQuestion } from '$lib/stores/composerQuestion.svelte';
 import { moveFocus } from '$lib/services/spatial-focus';
 import { uiStore } from '$lib/stores/ui.svelte';
 import type { Direction } from '$lib/utils/spatial-nav';
+import { isGroupChat, orderedGroupMembers } from '$lib/utils/group-plan';
 
 /**
  * The two surfaces the keyboard raises that belong to no panel: the sheet listing these keys,
@@ -260,7 +261,17 @@ export const SHORTCUTS: ShortcutDef[] = [
 		group: 'panels',
 		label: 'New chat',
 		binding: { mod: true, key: 'n' },
-		run: () => uiStore.startNewChat(flush)
+		run: () => {
+			const active = chatStore.activeChat;
+			if (isGroupChat(active)) {
+				uiStore.startGroupChat(
+					orderedGroupMembers(active).map((member) => member.characterId),
+					flush
+				);
+			} else {
+				uiStore.startNewChat(flush);
+			}
+		}
 	},
 
 	// ===== On a turn =====

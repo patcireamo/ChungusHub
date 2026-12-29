@@ -33,6 +33,7 @@ import { messageStore } from '$lib/stores/messages.svelte';
 import { steeringStore } from '$lib/stores/steering.svelte';
 import { toastStore } from '$lib/stores/toast.svelte';
 import { uiStore } from '$lib/stores/ui.svelte';
+import { isGroupChat, orderedGroupMembers } from '$lib/utils/group-plan';
 
 /** Read off the icon component itself, so a name that does not draw is a build error. */
 type CommandIcon = ComponentProps<typeof Icon>['name'];
@@ -223,10 +224,22 @@ export const COMMANDS: CommandDef[] = [
 		name: 'new',
 		group: 'chat',
 		icon: 'plus',
-		describe: 'Start another chat with this character',
-		unavailable: (ctx) =>
-			ctx.characterEntryId ? null : "This story's character is gone from the library",
+		describe: 'Start another chat with this character, or a fresh scene with this group',
+		unavailable: (ctx) => {
+			if (isGroupChat(chatStore.activeChat)) return null;
+			return ctx.characterEntryId ? null : "This story's character is gone from the library";
+		},
 		run: (_arg, ctx) => {
+			const active = chatStore.activeChat;
+			if (isGroupChat(active)) {
+				// Same prefilled group flow the composer's New chat row opens: a fresh scene,
+				// not another empty copy of this story.
+				uiStore.startGroupChat(
+					orderedGroupMembers(active).map((member) => member.characterId),
+					flush
+				);
+				return;
+			}
 			// Same guard as the menu row: createChat opens the chat it makes, which swaps out
 			// the state a running stream writes into.
 			if (messageStore.warnIfBusy()) return;
@@ -300,8 +313,12 @@ export const COMMANDS: CommandDef[] = [
 		group: 'open',
 		icon: 'user',
 		describe: "Open this story's character in the Library editor",
-		unavailable: (ctx) =>
-			ctx.characterEntryId ? null : "This story's character is gone from the library",
+		unavailable: (ctx) => {
+			if (isGroupChat(chatStore.activeChat)) {
+				return 'This story is a group; pick a member from the Library or Manage group';
+			}
+			return ctx.characterEntryId ? null : "This story's character is gone from the library";
+		},
 		run: (_arg, ctx) => uiStore.openLibraryEntry(ctx.characterEntryId!, 'character', flush)
 	},
 	{

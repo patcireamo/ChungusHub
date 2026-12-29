@@ -30,6 +30,7 @@ import {
 	toPromptCharacter
 } from './chat-setup';
 import { countTokens } from '$lib/tokenizer/count';
+import { groupMemberById, isGroupChat, orderedGroupMembers } from './group-plan';
 
 export interface LiveMacroContextOptions {
 	/** The message path macros read chat state from; defaults to the active path. */
@@ -39,32 +40,41 @@ export interface LiveMacroContextOptions {
 	/** Which generation this context serves, for entries that fire on only some kinds.
 	 *  Absent = a plain send. */
 	lorebookTrigger?: LorebookTrigger;
+	/** Group chats: the speaker this surface is acting for (the next caller's groupPlan[0]). */
+	speakerCharacterId?: string;
 }
 
 export function buildLiveMacroContext(opts: LiveMacroContextOptions = {}): MacroContext {
-	const characterEntry = chatStore.activeChat?.characterId
+	const activeChat = chatStore.activeChat;
+	const groupChat = isGroupChat(activeChat);
+	const speakerMember = groupChat ? groupMemberById(activeChat, opts.speakerCharacterId ?? null) : null;
+	const boundCharacterId = groupChat ? speakerMember?.characterId ?? null : activeChat?.characterId ?? null;
+	const boundVersionId = groupChat
+		? speakerMember?.characterVersionId ?? null
+		: activeChat?.characterVersionId ?? null;
+	const characterEntry = boundCharacterId
 		? characterLibraryStore.entries.find(
-				(e) => e.id === chatStore.activeChat?.characterId && e.type === 'character'
-			)
+				(e) => e.id === boundCharacterId && e.type === 'character'
+			) ?? null
 		: null;
-	// A pinned chat plays against its pinned variant's data, same rule as the meters
-	// and the generation path (prompt-builder swaps in the pinned version's data too).
+	// A pinned chat (or group member) plays against its pinned variant's data, same rule as
+	// the meters and the generation path (prompt-builder swaps in the pinned version's data too).
 	const characterData = characterEntry
-		? characterLibraryStore.dataForVersion(characterEntry, chatStore.activeChat?.characterVersionId ?? null)
+		? characterLibraryStore.dataForVersion(characterEntry, boundVersionId)
 		: null;
 	const character: PromptCharacter | null = characterEntry && characterData
 		? {
-				name: characterEntry.identity.name,
+				name: groupChat && speakerMember ? speakerMember.label : characterEntry.identity.name,
 				traits: characterData.traits,
 				storyNotes: ''
 			}
 		: null;
 	const chatMessages = opts.chatMessages ?? chatStore.currentChatState?.activePath ?? [];
-	const preset = chatPreset(chatStore.activeChat);
+	const preset = chatPreset(activeChat);
 	// Same budget derivation as buildMacroContext (share of the prompt budget, counted with
 	// the active model's encoding), so these surfaces inject the same block the prompt does.
 	const lorebookSettings = lorebookSettingsStore.settings;
-	const promptTarget = resolvePromptTarget(chatStore.activeChat);
+	const promptTarget = resolvePromptTarget(activeChat);
 	const lorebookBudget =
 		lorebookSettings.budgetPercent > 0
 			? {
@@ -72,10 +82,17 @@ export function buildLiveMacroContext(opts: LiveMacroContextOptions = {}): Macro
 					count: (text: string) => countTokens(text, promptTarget.model)
 				}
 			: undefined;
-	const persona = chatPersonaEntry(chatStore.activeChat);
+	const persona = chatPersonaEntry(activeChat);
 	const base: MacroContext = {
 		resolvedPersona: toPromptCharacter(persona),
 		resolvedCharacters: character ? [character] : [],
+		...(groupChat && activeChat
+			? {
+					groupNames: orderedGroupMembers(activeChat).map((member) => member.label),
+					speakerName: speakerMember?.label,
+					groupTitle: activeChat.title
+				}
+			: {}),
 		chatMessages,
 		controls: preset?.controls ?? [],
 		customFields: presetControlsStore.valuesFor(preset?.id ?? null),
@@ -87,8 +104,8 @@ export function buildLiveMacroContext(opts: LiveMacroContextOptions = {}): Macro
 	const lore = resolveLorebooks({
 		books: lorebookStore.booksForChat({
 			cards: [...(characterData?.lorebookIds ?? []), ...(persona?.data.lorebookIds ?? [])],
-			chat: chatLorebookClaim(chatStore.activeChat),
-			muted: chatMutedLorebookClaim(chatStore.activeChat)
+			chat: chatLorebookClaim(activeChat),
+			muted: chatMutedLorebookClaim(activeChat)
 		}),
 		messages: chatMessages.map((m) => m.content),
 		// The steering these surfaces sit beside is scannable, through the store's gated
@@ -97,7 +114,11 @@ export function buildLiveMacroContext(opts: LiveMacroContextOptions = {}): Macro
 		fields: lorebookScanFields(
 			base.resolvedCharacters ?? [],
 			base.resolvedPersona,
-			steeringScanText(steeringStore.promptNotesFor(steeringTargetForChat(chatStore.activeChat)))
+			steeringScanText(
+				steeringStore.promptNotesFor(
+					steeringTargetForChat(activeChat, groupChat ? speakerMember?.characterId : undefined)
+				)
+			)
 		),
 		trigger: opts.lorebookTrigger,
 		history: lorebookHistory(chatMessages),

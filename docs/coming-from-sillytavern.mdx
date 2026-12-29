@@ -10,7 +10,7 @@ One pass over your profile folder brings:
 - **Characters**, with the lorebooks embedded in their cards linked as it goes
 - **Sprites**, each pack landing on its character, labelled by filename
 - **Personas**, name and description read out of `settings.json` beside their avatars
-- **Chats**, with every swipe kept as a branch
+- **Single-character chats**, with every swipe kept as a branch
 - **Worlds**, as lorebooks
 - **Backgrounds**
 
@@ -53,7 +53,12 @@ world info file in **Library → Lorebooks**, a regex script in **Settings → R
   adds one instead of replacing what was there, and the story map is how you move around it.
   Imported swipes arrive as exactly that.
 - **Hidden turns come back visible.** There is no per-message hide here, so a turn SillyTavern
-  was keeping out of the prompt imports as an ordinary one.
+  was keeping out of the prompt imports as an ordinary one. System messages, including hidden
+  ones with their own labels, are ignored when checking whether a transcript has several
+  character speakers.
+- **Group chats are native here.** You can create a group in ChungusHub with two or more
+  characters, choose who answers next, run a round, mute a figure, and keep every reply
+  attributed to the figure that wrote it. Groups share one active branch and one scene.
 - **Nothing rewrites a stored message.** A regex script set to rewrite permanently applies to
   what you read and what is sent instead, leaving the message as it was written.
 - **Connections instead of one API profile.** Several live side by side and each part of the app
@@ -62,7 +67,11 @@ world info file in **Library → Lorebooks**, a regex script in **Settings → R
 
 ## What is not here yet
 
-- **Group chats.** One character to a chat for now.
+- **SillyTavern group chat import.** ChungusHub detects a SillyTavern group transcript and
+  refuses it in the single-character chat importer instead of quietly binding the whole cast to
+  one card. Importing a SillyTavern group definition and JSONL history together, mapping unknown
+  figures, and carrying group labels or variants across is planned future work. Create the
+  group in ChungusHub for now.
 - **SillyTavern's own settings.** Presets, sampler configs and instruct templates do not import.
   ChungusHub's presets are its own format.
 - **Chat export.** Chats come in and do not go back out.

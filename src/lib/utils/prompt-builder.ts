@@ -30,6 +30,7 @@ import {
 	toPromptCharacter
 } from './chat-setup';
 import { assemblePrompt, type PromptRecall } from './prompt-assembly';
+import { groupMemberById, isGroupChat, orderedGroupMembers } from './group-plan';
 
 const ACTIVE_PERSONA_KEY = 'activePersonaId';
 
@@ -45,6 +46,12 @@ export interface PromptBuildContext {
 	rewrite?: { message: Message; note: string };
 	/** Which generation this is, for lorebook entries limited to some kinds. Defaults to a send. */
 	lorebookTrigger?: LorebookTrigger;
+	/** Opening Scene builds only: group openings get the opening-specific final group
+	 *  reinforcement after preset and history. Single chats and other paths ignore it. */
+	openingScene?: boolean;
+	/** Group chats: the cast member this reply is being built for. Required for a group;
+	 *  ignored by single-character chats, which keep resolving their bound character. */
+	speakerCharacterId?: string;
 	/** Who this prompt is being built FOR: model, token budget, and post-processing all
 	 *  resolve from this target's connection, so an Opening Scene pinned to its own
 	 *  connection is assembled in that connection's terms, not primary's.
@@ -88,22 +95,43 @@ export async function buildPromptMessages(context: PromptBuildContext): Promise<
 	// active one, effective either way. Read after the chat, since the chat is what answers it.
 	const preset: PromptPreset | null = chatPreset(chat);
 	const libraryEntries = chat ? await db.getAllLibraryEntries() : [];
-	let character = chat?.characterId
-		? libraryEntries.find((entry) => entry.id === chat.characterId && entry.type === 'character') ?? null
+	const groupChat = isGroupChat(chat);
+	const speakerMember = groupChat ? groupMemberById(chat, context.speakerCharacterId ?? null) : null;
+	if (groupChat && !speakerMember) {
+		throw new Error('A group prompt needs the selected speaker character.');
+	}
+	const boundCharacterId = groupChat ? speakerMember!.characterId : chat?.characterId ?? null;
+	const boundVersionId = groupChat ? speakerMember!.characterVersionId : chat?.characterVersionId ?? null;
+	let character = boundCharacterId
+		? libraryEntries.find((entry) => entry.id === boundCharacterId && entry.type === 'character') ?? null
 		: null;
+	if (groupChat && !character) {
+		throw new Error(
+			`The character card for ${speakerMember!.label} is missing. Open Manage group to repair the cast.`
+		);
+	}
 
-	// A pinned chat plays against its pinned variant's row, always: the library's
-	// active version has no say here, so a chat's prompt never shifts because the user
-	// switched variants somewhere else. A missing row means the pin dangles: surface
-	// it, never silently fall back to a different variant of the character.
-	if (character && chat?.characterVersionId) {
-		const version = await db.getCharacterVersion(chat.characterVersionId);
+	// A pinned chat (or group member) plays against its pinned variant's row, always: the
+	// library's active version has no say here, so a prompt never shifts because the user
+	// switched variants somewhere else. A missing row means the pin dangles: surface it,
+	// never silently fall back to a different variant of the character.
+	if (character && boundVersionId) {
+		const version = await db.getCharacterVersion(boundVersionId);
 		if (!version || version.entryId !== character.id) {
 			throw new Error(
-				`This chat is pinned to a character version that no longer exists. Repin it from the version menu.`
+				groupChat
+					? `The pinned character version for ${speakerMember!.label} no longer exists. Open Manage group to repair the cast.`
+					: `This chat is pinned to a character version that no longer exists. Repin it from the version menu.`
 			);
 		}
 		character = { ...character, data: version.data };
+	} else if (groupChat && character) {
+		const versions = await db.getAllCharacterVersions();
+		if (versions.some((version) => version.entryId === character!.id)) {
+			throw new Error(
+				`${speakerMember!.label} has no pinned character version. Open Manage group to repair the cast.`
+			);
+		}
 	}
 	// The chat's own persona while it names one that still exists, else the app's. Same
 	// resolver the meter and the transcript run, against the rows read here rather than the
@@ -141,7 +169,7 @@ export async function buildPromptMessages(context: PromptBuildContext): Promise<
 	// assemblePrompt alone decides placement and pricing; this is only the gate and the
 	// scope match.
 	const steeringNotes = featurePromptsStore.steeringEnabled ? await db.getAllSteeringNotes() : [];
-	const steeringTarget = steeringTargetForChat(chat);
+	const steeringTarget = steeringTargetForChat(chat, groupChat ? speakerMember!.characterId : undefined);
 	const resolvedSteering = resolveSteeringForPrompt(
 		steeringNotes,
 		steeringTarget,
@@ -158,10 +186,15 @@ export async function buildPromptMessages(context: PromptBuildContext): Promise<
 	// composer's meter runs, so the price on screen is the price of the request.
 	const promptTarget = resolvePromptTarget(chat, context.target ?? 'primary');
 
+	const groupNames = groupChat && chat ? orderedGroupMembers(chat).map((member) => member.label) : undefined;
 	const { messages, lorebook, continuationSent } = assemblePrompt({
 		preset,
 		resolvedCharacters: character ? [toPromptCharacter(character)!] : [],
 		resolvedPersona: toPromptCharacter(personaEntry),
+		groupNames,
+		speakerName: groupChat ? speakerMember!.label : undefined,
+		groupTitle: groupChat && chat ? chat.title : undefined,
+		openingScene: context.openingScene,
 		lorebooks,
 		lorebookSettings: lorebookSettingsStore.settings,
 		lorebookTrigger: context.lorebookTrigger,

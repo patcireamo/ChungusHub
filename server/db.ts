@@ -153,6 +153,14 @@ const CHAT_DEFAULT_KEYS = [
 	'defaultVersionId'
 ] as const;
 
+interface GroupMember {
+	characterId: string;
+	characterVersionId: string | null;
+	position: number;
+	muted: boolean;
+	label: string;
+}
+
 /** A chat row as a caller hands it in, shared by the two doors that create one. */
 interface NewChatRow {
 	id: string;
@@ -537,6 +545,35 @@ const MIGRATIONS: Migration[] = [
 		-- saved before this column sends exactly the request it always did.
 		ALTER TABLE connection_credentials ADD COLUMN extra_headers TEXT;
 		`
+	},
+	{
+		version: 46,
+		name: 'group_chats',
+		sql: `
+		-- A group chat keeps its mode here and its cast in chat_group_members. NULL is the
+		-- single-character chat every existing row already is, including orphaned ones.
+		-- group_rev guards concurrent edits of the mode and member list.
+		ALTER TABLE chats ADD COLUMN group_mode TEXT CHECK (group_mode IS NULL OR group_mode IN ('rotate', 'manual'));
+		ALTER TABLE chats ADD COLUMN group_rev INTEGER NOT NULL DEFAULT 0;
+
+		CREATE TABLE chat_group_members (
+			chat_id TEXT NOT NULL,
+			character_id TEXT NOT NULL,
+			character_version_id TEXT,
+			position INTEGER NOT NULL,
+			muted INTEGER NOT NULL DEFAULT 0,
+			label TEXT NOT NULL,
+			PRIMARY KEY (chat_id, character_id),
+			UNIQUE (chat_id, position),
+			FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+		);
+		CREATE INDEX idx_chat_group_members_character ON chat_group_members(character_id);
+
+		-- Speaker attribution is stored on the turn itself: a group answer keeps the character
+		-- and the group label it had when written, and no card delete removes that history.
+		ALTER TABLE messages ADD COLUMN speaker_character_id TEXT;
+		ALTER TABLE messages ADD COLUMN speaker_name TEXT;
+		`
 	}
 ];
 
@@ -692,7 +729,7 @@ class ServerDatabase {
 
 	// ===== MAPPERS (DB rows -> camelCase domain objects the client expects) =====
 
-	private mapChat(row: Record<string, unknown>): unknown {
+	private mapChat(row: Record<string, unknown>, groupMembers: GroupMember[] = []): unknown {
 		return {
 			id: row.id,
 			title: row.title,
@@ -709,8 +746,126 @@ class ServerDatabase {
 			// above): a corrupt blob must not fail this row's read (and getAllChats maps
 			// every chat in one query, so it must not fail ALL of them either). The
 			// client's normalizeChatFeatureState is the only reader.
-			featureState: row.feature_state ?? null
+			featureState: row.feature_state ?? null,
+			groupMode: row.group_mode === 'rotate' || row.group_mode === 'manual' ? row.group_mode : null,
+			groupRev: typeof row.group_rev === 'number' ? row.group_rev : 0,
+			groupMembers
 		};
+	}
+
+	private mapGroupMember(row: {
+		character_id: string;
+		character_version_id: string | null;
+		position: number;
+		muted: number;
+		label: string;
+	}): GroupMember {
+		return {
+			characterId: row.character_id,
+			characterVersionId: row.character_version_id ?? null,
+			position: row.position,
+			muted: !!row.muted,
+			label: row.label
+		};
+	}
+
+	private groupMembersOfChat(chatId: string): GroupMember[] {
+		return this.select<{
+			character_id: string;
+			character_version_id: string | null;
+			position: number;
+			muted: number;
+			label: string;
+		}[]>(
+			'SELECT character_id, character_version_id, position, muted, label FROM chat_group_members WHERE chat_id = ? ORDER BY position ASC',
+			[chatId]
+		).map((row) => this.mapGroupMember(row));
+	}
+
+	private allGroupMembersByChat(): Map<string, GroupMember[]> {
+		const out = new Map<string, GroupMember[]>();
+		const rows = this.select<
+			{
+				chat_id: string;
+				character_id: string;
+				character_version_id: string | null;
+				position: number;
+				muted: number;
+				label: string;
+			}[]
+		>(
+			'SELECT chat_id, character_id, character_version_id, position, muted, label FROM chat_group_members ORDER BY chat_id ASC, position ASC'
+		);
+		for (const row of rows) {
+			const member = this.mapGroupMember(row);
+			const bucket = out.get(row.chat_id);
+			if (bucket) bucket.push(member);
+			else out.set(row.chat_id, [member]);
+		}
+		return out;
+	}
+
+	private normalizeGroupMode(mode: unknown): 'rotate' | 'manual' {
+		if (mode === 'rotate' || mode === 'manual') return mode;
+		throw new Error(`Group mode must be "rotate" or "manual"; got ${JSON.stringify(mode)}.`);
+	}
+
+	private requireGroupCharacterId(value: unknown): string {
+		if (typeof value !== 'string' || !value.trim()) {
+			throw new Error('Group member characterId must be a non-empty string.');
+		}
+		return value;
+	}
+
+	private loadGroupCharacter(characterId: string): { id: string; name: string; defaultVersionId: string | null } {
+		const entry = this.getLibraryEntry(characterId) as {
+			id?: string;
+			type?: string;
+			identity?: { name?: unknown };
+			defaultVersionId?: unknown;
+		} | null;
+		if (!entry) throw new Error(`Group member character ${characterId} does not exist.`);
+		if (entry.type !== 'character') throw new Error(`Group member ${characterId} is not a character.`);
+		const rawName = entry.identity?.name;
+		const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : 'Unnamed Character';
+		const seed =
+			typeof entry.defaultVersionId === 'string' && entry.defaultVersionId ? entry.defaultVersionId : null;
+		return { id: entry.id ?? characterId, name, defaultVersionId: seed };
+	}
+
+	private groupVersionSeed(entryId: string, defaultVersionId: string | null): string | null {
+		const versions = this.select<{ id: string }[]>(
+			'SELECT id FROM character_versions WHERE entry_id = ? ORDER BY created_at ASC, rowid ASC',
+			[entryId]
+		);
+		if (defaultVersionId && versions.some((v) => v.id === defaultVersionId)) return defaultVersionId;
+		return versions[0]?.id ?? null;
+	}
+
+	private uniqueGroupLabel(base: string, used: Set<string>): string {
+		let label = base;
+		let suffix = 2;
+		while (used.has(label)) {
+			label = `${base} (${suffix})`;
+			suffix += 1;
+		}
+		used.add(label);
+		return label;
+	}
+
+	/** Drop every group membership naming a character, bumping each affected group's
+	 *  revision so a concurrent cast edit on another device sees the change. Historical
+	 *  speakers on messages are deliberately left alone. */
+	private detachCharacterFromGroups(characterId: string): string[] {
+		const affected = this.select<{ chat_id: string }[]>(
+			'SELECT DISTINCT chat_id FROM chat_group_members WHERE character_id = ?',
+			[characterId]
+		).map((row) => row.chat_id);
+		if (!affected.length) return [];
+		this.execute('DELETE FROM chat_group_members WHERE character_id = ?', [characterId]);
+		const holes = affected.map(() => '?').join(', ');
+		this.execute(`UPDATE chats SET group_rev = group_rev + 1 WHERE id IN (${holes})`, affected);
+		return affected;
 	}
 
 	private mapMessage(row: Record<string, unknown>): unknown {
@@ -721,6 +876,8 @@ class ServerDatabase {
 			role: row.role,
 			content: row.content,
 			personaId: row.persona_id ?? null,
+			speakerCharacterId: row.speaker_character_id ?? null,
+			speakerName: row.speaker_name ?? null,
 			branchLabel: row.branch_label ? JSON.parse(row.branch_label as string) : null,
 			thinking: row.thinking ?? null,
 			attachments: row.attachments_json ? JSON.parse(row.attachments_json as string) : null,
@@ -747,15 +904,16 @@ class ServerDatabase {
 	// ===== CHATS =====
 
 	getAllChats(): unknown[] {
+		const members = this.allGroupMembersByChat();
 		const rows = this.select<Record<string, unknown>[]>(
 			'SELECT * FROM chats ORDER BY updated_at DESC'
 		);
-		return rows.map((r) => this.mapChat(r));
+		return rows.map((r) => this.mapChat(r, members.get(r.id as string) ?? []));
 	}
 
 	getChat(id: string): unknown {
 		const rows = this.select<Record<string, unknown>[]>('SELECT * FROM chats WHERE id = ?', [id]);
-		return rows[0] ? this.mapChat(rows[0]) : null;
+		return rows[0] ? this.mapChat(rows[0], this.groupMembersOfChat(id)) : null;
 	}
 
 	insertChat(chat: NewChatRow): void {
@@ -777,6 +935,297 @@ class ServerDatabase {
 				chat.isFavorite ? 1 : 0
 			]
 		);
+	}
+
+	/**
+	 * Create a group chat and its ordered cast atomically. A group always starts with at least
+	 * two distinct characters; labels, version seeds and positions are assigned here. The
+	 * single-character columns stay empty, as group membership lives in chat_group_members.
+	 */
+	insertGroupChat(chat: Record<string, unknown> & { id: string }, characterIds: unknown[]): void {
+		this.inTransaction(() => {
+			if (typeof chat.id !== 'string' || !chat.id) {
+				throw new Error('insertGroupChat: chat id must be a non-empty string.');
+			}
+			if (typeof chat.title !== 'string') {
+				throw new Error('insertGroupChat: chat title must be a string.');
+			}
+			const mode = this.normalizeGroupMode(chat.groupMode ?? 'rotate');
+			if (!Array.isArray(characterIds) || characterIds.length < 2) {
+				throw new Error('insertGroupChat: a group chat needs at least two characters.');
+			}
+			const ids = characterIds.map((id) => this.requireGroupCharacterId(id));
+			const seen = new Set<string>();
+			for (const id of ids) {
+				if (seen.has(id)) throw new Error(`insertGroupChat: character ${id} is listed more than once.`);
+				seen.add(id);
+			}
+			const usedLabels = new Set<string>();
+			const members = ids.map((id, position) => {
+				const character = this.loadGroupCharacter(id);
+				return {
+					characterId: id,
+					characterVersionId: this.groupVersionSeed(id, character.defaultVersionId),
+					position,
+					muted: 0,
+					label: this.uniqueGroupLabel(character.name, usedLabels)
+				};
+			});
+			this.execute(
+				`INSERT INTO chats (id, title, created_at, updated_at, root_message_id, active_leaf_id, canon_leaf_id, settings_json, character_id, character_version_id, feature_state, seeded_greetings, is_favorite, group_mode, group_rev)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, 0)`,
+				[
+					chat.id,
+					chat.title,
+					chat.createdAt,
+					chat.updatedAt,
+					chat.rootMessageId ?? null,
+					chat.activeLeafId ?? null,
+					chat.canonLeafId ?? null,
+					chat.settings ? JSON.stringify(chat.settings) : null,
+					chat.featureState ?? null,
+					chat.isFavorite ? 1 : 0,
+					mode
+				]
+			);
+			for (const member of members) {
+				this.execute(
+					'INSERT INTO chat_group_members (chat_id, character_id, character_version_id, position, muted, label) VALUES (?, ?, ?, ?, ?, ?)',
+					[
+						chat.id,
+						member.characterId,
+						member.characterVersionId,
+						member.position,
+						member.muted,
+						member.label
+					]
+				);
+			}
+		});
+	}
+
+	/**
+	 * Replace a group's mode and ordered cast. The array order is the member order, and
+	 * `expectedRev` must match `group_rev` or the write refuses (caller reloads and retries).
+	 * Existing labels stay stable; a hidden version falls back to the character's seed.
+	 */
+	updateChatGroup(chatId: string, expectedRev: number, mode: unknown, members: unknown): void {
+		this.inTransaction(() => {
+			if (typeof chatId !== 'string' || !chatId) {
+				throw new Error('updateChatGroup: chatId must be a non-empty string.');
+			}
+			if (typeof expectedRev !== 'number' || !Number.isInteger(expectedRev)) {
+				throw new Error('updateChatGroup: expectedRev must be an integer.');
+			}
+			const normalizedMode = this.normalizeGroupMode(mode);
+			if (!Array.isArray(members)) throw new Error('updateChatGroup: members must be an array.');
+			const chat = this.select<{ group_mode: string | null; group_rev: number }[]>(
+				'SELECT group_mode, group_rev FROM chats WHERE id = ?',
+				[chatId]
+			)[0];
+			if (!chat) throw new Error(`updateChatGroup: no chat with id ${chatId}`);
+			if (!chat.group_mode) throw new Error(`updateChatGroup: chat ${chatId} is not a group chat.`);
+			if (chat.group_rev !== expectedRev) {
+				throw new Error(
+					`updateChatGroup: group revision conflict for chat ${chatId} (expected ${expectedRev}, current ${chat.group_rev}).`
+				);
+			}
+
+			const existingLabels = new Map(
+				this.select<{ character_id: string; label: string }[]>(
+					'SELECT character_id, label FROM chat_group_members WHERE chat_id = ?',
+					[chatId]
+				).map((row) => [row.character_id, row.label] as const)
+			);
+			const parsed: { characterId: string; requestedVersion: string | null; muted: boolean }[] = [];
+			const seen = new Set<string>();
+			for (const raw of members) {
+				if (!raw || typeof raw !== 'object') {
+					throw new Error('updateChatGroup: each member must be an object.');
+				}
+				const member = raw as Record<string, unknown>;
+				const characterId = this.requireGroupCharacterId(member.characterId);
+				if (seen.has(characterId)) {
+					throw new Error(`updateChatGroup: character ${characterId} is listed more than once.`);
+				}
+				seen.add(characterId);
+				if (typeof member.muted !== 'boolean') {
+					throw new Error(`updateChatGroup: muted for ${characterId} must be a boolean.`);
+				}
+				let requestedVersion: string | null = null;
+				if (member.characterVersionId !== undefined && member.characterVersionId !== null) {
+					if (typeof member.characterVersionId !== 'string' || !member.characterVersionId) {
+						throw new Error(
+							`updateChatGroup: characterVersionId for ${characterId} must be a non-empty string or null.`
+						);
+					}
+					requestedVersion = member.characterVersionId;
+				}
+				parsed.push({ characterId, requestedVersion, muted: member.muted });
+			}
+
+			const retainedLabels = [...existingLabels.entries()]
+				.filter(([characterId]) => seen.has(characterId))
+				.map(([, label]) => label);
+			const usedLabels = new Set(retainedLabels);
+			if (usedLabels.size !== retainedLabels.length) {
+				throw new Error(`updateChatGroup: chat ${chatId} holds duplicate group labels.`);
+			}
+			const rows: {
+				characterId: string;
+				characterVersionId: string | null;
+				position: number;
+				muted: number;
+				label: string;
+			}[] = [];
+			for (let position = 0; position < parsed.length; position++) {
+				const member = parsed[position];
+				const character = this.loadGroupCharacter(member.characterId);
+				let versionId: string | null;
+				if (member.requestedVersion !== null) {
+					const version = this.select<{ id: string }[]>(
+						'SELECT id FROM character_versions WHERE id = ? AND entry_id = ?',
+						[member.requestedVersion, member.characterId]
+					)[0];
+					if (!version) {
+						throw new Error(
+							`updateChatGroup: version ${member.requestedVersion} does not belong to character ${member.characterId}.`
+						);
+					}
+					versionId = member.requestedVersion;
+				} else {
+					versionId = this.groupVersionSeed(member.characterId, character.defaultVersionId);
+				}
+				const existingLabel = existingLabels.get(member.characterId);
+				const label =
+					existingLabel !== undefined
+						? existingLabel
+						: this.uniqueGroupLabel(character.name, usedLabels);
+				rows.push({
+					characterId: member.characterId,
+					characterVersionId: versionId,
+					position,
+					muted: member.muted ? 1 : 0,
+					label
+				});
+			}
+
+			const changed = this.execute(
+				'UPDATE chats SET group_mode = ?, group_rev = group_rev + 1 WHERE id = ? AND group_rev = ? AND group_mode IS NOT NULL',
+				[normalizedMode, chatId, expectedRev]
+			);
+			if (changed !== 1) {
+				throw new Error(`updateChatGroup: group revision conflict for chat ${chatId}.`);
+			}
+			this.execute('DELETE FROM chat_group_members WHERE chat_id = ?', [chatId]);
+			for (const row of rows) {
+				this.execute(
+					'INSERT INTO chat_group_members (chat_id, character_id, character_version_id, position, muted, label) VALUES (?, ?, ?, ?, ?, ?)',
+					[chatId, row.characterId, row.characterVersionId, row.position, row.muted, row.label]
+				);
+			}
+		});
+	}
+
+	/**
+	 * Append one turn to a group chat, guarded by the active leaf and group revision the
+	 * caller read. For an assistant turn the speaker must be a current member and its stored
+	 * label is resolved here; user/system turns carry no speaker. The chat pointers move in
+	 * the same transaction as the row.
+	 */
+	appendGroupMessage(
+		message: Record<string, unknown> & { id: string; chatId: string },
+		expectedLeafId: string | null,
+		expectedGroupRev: number
+	): void {
+		this.inTransaction(() => {
+			if (!message || typeof message !== 'object') throw new Error('appendGroupMessage: message is required.');
+			if (typeof message.id !== 'string' || !message.id) {
+				throw new Error('appendGroupMessage: message id must be a non-empty string.');
+			}
+			if (typeof message.chatId !== 'string' || !message.chatId) {
+				throw new Error('appendGroupMessage: message chatId must be a non-empty string.');
+			}
+			if (typeof expectedGroupRev !== 'number' || !Number.isInteger(expectedGroupRev)) {
+				throw new Error('appendGroupMessage: expectedGroupRev must be an integer.');
+			}
+			const chat = this.select<
+				{
+					group_mode: string | null;
+					group_rev: number;
+					active_leaf_id: string | null;
+					root_message_id: string | null;
+				}[]
+			>('SELECT group_mode, group_rev, active_leaf_id, root_message_id FROM chats WHERE id = ?', [
+				message.chatId
+			])[0];
+			if (!chat) throw new Error(`appendGroupMessage: no chat with id ${message.chatId}`);
+			if (!chat.group_mode) throw new Error(`appendGroupMessage: chat ${message.chatId} is not a group chat.`);
+			if (chat.group_rev !== expectedGroupRev) {
+				throw new Error(
+					`appendGroupMessage: group revision conflict for chat ${message.chatId} (expected ${expectedGroupRev}, current ${chat.group_rev}).`
+				);
+			}
+			if ((chat.active_leaf_id ?? null) !== (expectedLeafId ?? null)) {
+				throw new Error(
+					`appendGroupMessage: active leaf changed for chat ${message.chatId} (expected ${expectedLeafId ?? 'null'}).`
+				);
+			}
+			if (message.role !== 'user' && message.role !== 'assistant' && message.role !== 'system') {
+				throw new Error('appendGroupMessage: message role must be user, assistant or system.');
+			}
+			const parentId = (message.parentId as string | null | undefined) ?? null;
+			if ((parentId ?? null) !== (expectedLeafId ?? null)) {
+				throw new Error(
+					`appendGroupMessage: parent ${parentId ?? 'null'} must be the expected active leaf ${expectedLeafId ?? 'null'}.`
+				);
+			}
+			if (parentId !== null) {
+				const parent = this.select<{ chat_id: string }[]>('SELECT chat_id FROM messages WHERE id = ?', [parentId])[0];
+				if (!parent) throw new Error(`appendGroupMessage: parent message ${parentId} does not exist.`);
+				if (parent.chat_id !== message.chatId) {
+					throw new Error('appendGroupMessage: parent message belongs to another chat.');
+				}
+			}
+			let speakerCharacterId: string | null = null;
+			let speakerName: string | null = null;
+			if (message.role === 'assistant') {
+				if (typeof message.speakerCharacterId !== 'string' || !message.speakerCharacterId) {
+					throw new Error('appendGroupMessage: a group assistant message needs speakerCharacterId.');
+				}
+				if (
+					message.speakerName !== undefined &&
+					message.speakerName !== null &&
+					typeof message.speakerName !== 'string'
+				) {
+					throw new Error('appendGroupMessage: speakerName must be a string or null.');
+				}
+				const member = this.select<{ label: string }[]>(
+					'SELECT label FROM chat_group_members WHERE chat_id = ? AND character_id = ?',
+					[message.chatId, message.speakerCharacterId]
+				)[0];
+				if (!member) {
+					throw new Error(
+						`appendGroupMessage: character ${message.speakerCharacterId} is not a member of chat ${message.chatId}.`
+					);
+				}
+				speakerCharacterId = message.speakerCharacterId;
+				speakerName = member.label;
+			} else if (message.speakerCharacterId != null || message.speakerName != null) {
+				throw new Error('appendGroupMessage: only assistant messages carry a speaker.');
+			}
+			this.insertMessage({
+				...message,
+				parentId,
+				speakerCharacterId,
+				speakerName
+			});
+			const rootId = chat.root_message_id ?? (parentId === null ? message.id : null);
+			this.execute(
+				'UPDATE chats SET active_leaf_id = ?, root_message_id = ?, updated_at = ? WHERE id = ?',
+				[message.id, rootId, Date.now(), message.chatId]
+			);
+		});
 	}
 
 	/**
@@ -850,8 +1299,8 @@ class ServerDatabase {
 			// Chat row first (messages.chat_id is a real FK), its pointers last, the same
 			// ordering createChat -> seedCharacterGreetings uses, for the same reason.
 			this.execute(
-				`INSERT INTO chats (id, title, created_at, updated_at, root_message_id, active_leaf_id, canon_leaf_id, settings_json, character_id, character_version_id, feature_state, seeded_greetings, is_favorite)
-				 VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, 0)`,
+				`INSERT INTO chats (id, title, created_at, updated_at, root_message_id, active_leaf_id, canon_leaf_id, settings_json, character_id, character_version_id, feature_state, seeded_greetings, is_favorite, group_mode, group_rev)
+				 VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, 0, ?, 0)`,
 				[
 					newChatId,
 					title,
@@ -863,9 +1312,40 @@ class ServerDatabase {
 					source.feature_state ?? null,
 					// The copy holds the same rows, so it holds the same claim: a duplicate of a
 					// chat nobody has written in is one too, and follows the card just like it.
-					source.seeded_greetings ?? null
+					source.seeded_greetings ?? null,
+					source.group_mode ?? null
 				]
 			);
+
+			// A copied group keeps its cast, labels, order and version bindings. Its revision
+			// starts at 0 like its message revisions: no device holds a rev for the new chat.
+			if (source.group_mode) {
+				const members = this.select<
+					{
+						character_id: string;
+						character_version_id: string | null;
+						position: number;
+						muted: number;
+						label: string;
+					}[]
+				>(
+					'SELECT character_id, character_version_id, position, muted, label FROM chat_group_members WHERE chat_id = ? ORDER BY position ASC',
+					[chatId]
+				);
+				for (const member of members) {
+					this.execute(
+						'INSERT INTO chat_group_members (chat_id, character_id, character_version_id, position, muted, label) VALUES (?, ?, ?, ?, ?, ?)',
+						[
+							newChatId,
+							member.character_id,
+							member.character_version_id ?? null,
+							member.position,
+							member.muted,
+							member.label
+						]
+					);
+				}
+			}
 
 			// Parent-first: messages.parent_id is a real FK, so a child can never land
 			// before its parent. BFS from the roots reaches every node exactly once.
@@ -885,9 +1365,9 @@ class ServerDatabase {
 				// rows rest at 0 and the first open reads them full like any other chat.
 				this.execute(
 					`INSERT INTO messages
-					 (id, chat_id, parent_id, role, content, persona_id, branch_label, thinking, attachments_json, created_at, edited_at, minor_edited_at, sprite_label,
+					 (id, chat_id, parent_id, role, content, persona_id, speaker_character_id, speaker_name, branch_label, thinking, attachments_json, created_at, edited_at, minor_edited_at, sprite_label,
 					  model, provider, tokens_prompt, tokens_completion, finish_reason, generation_ms, first_token_ms, reasoning_ms, lore_json, sibling_index)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					[
 						idMap.get(row.id as string),
 						newChatId,
@@ -895,6 +1375,8 @@ class ServerDatabase {
 						row.role,
 						row.content,
 						row.persona_id ?? null,
+						row.speaker_character_id ?? null,
+						row.speaker_name ?? null,
 						row.branch_label ?? null,
 						row.thinking ?? null,
 						row.attachments_json ?? null,
@@ -1010,6 +1492,17 @@ class ServerDatabase {
 
 	updateChat(chat: Record<string, unknown> & { id: string }, options: { touchUpdatedAt?: boolean } = {}): void {
 		const { touchUpdatedAt = false } = options;
+		if (chat.characterId !== undefined || chat.characterVersionId !== undefined) {
+			const target = this.select<{ group_mode: string | null }[]>(
+				'SELECT group_mode FROM chats WHERE id = ?',
+				[chat.id]
+			)[0];
+			if (target?.group_mode && ((chat.characterId ?? null) !== null || (chat.characterVersionId ?? null) !== null)) {
+				throw new Error(
+					'updateChat: group chats keep characterId and characterVersionId empty; use updateChatGroup for the cast.'
+				);
+			}
+		}
 		const updates: string[] = [];
 		const values: unknown[] = [];
 
@@ -1126,13 +1619,56 @@ class ServerDatabase {
 		 *  than by the caller so a page that never comes back cannot leave guidance armed to
 		 *  apply itself twice (architecture/chat-sessions.md). */
 		spendSteeringIds: string[];
+		/** Group chats: the member that spoke this turn. Required there; forbidden on a
+		 *  single-character chat. The stored speakerName is always the server's member label. */
+		speakerCharacterId?: string | null;
+		/** Group chats: the group revision the generation started against. */
+		expectedGroupRev?: number;
+		/** Group chats: the label captured server-side at request start. Falls back to the
+		 *  current membership label when a caller does not supply one. */
+		speakerName?: string | null;
 	}): { messageId: string; spentSteeringIds: string[] } | null {
 		return this.inTransaction(() => {
-			const chat = this.select<{ active_leaf_id: string | null; root_message_id: string | null }[]>(
-				'SELECT active_leaf_id, root_message_id FROM chats WHERE id = ?',
-				[commit.chatId]
-			)[0];
+			const chat = this.select<
+				{
+					active_leaf_id: string | null;
+					root_message_id: string | null;
+					group_mode: string | null;
+					group_rev: number;
+				}[]
+			>('SELECT active_leaf_id, root_message_id, group_mode, group_rev FROM chats WHERE id = ?', [
+				commit.chatId
+			])[0];
 			if (!chat) return null;
+
+			let speakerCharacterId: string | null = null;
+			let speakerName: string | null = null;
+			if (chat.group_mode) {
+				if (typeof commit.expectedGroupRev !== 'number' || commit.expectedGroupRev !== chat.group_rev) {
+					throw new Error(
+						`commitGeneratedTurn: group revision conflict for chat ${commit.chatId} (expected ${String(commit.expectedGroupRev)}, current ${chat.group_rev}).`
+					);
+				}
+				if (typeof commit.speakerCharacterId !== 'string' || !commit.speakerCharacterId) {
+					throw new Error(
+						`commitGeneratedTurn: a group chat answer needs speakerCharacterId.`
+					);
+				}
+				const member = this.select<{ label: string }[]>(
+					'SELECT label FROM chat_group_members WHERE chat_id = ? AND character_id = ?',
+					[commit.chatId, commit.speakerCharacterId]
+				)[0];
+				if (!member) {
+					throw new Error(
+						`commitGeneratedTurn: character ${commit.speakerCharacterId} is not a member of chat ${commit.chatId}.`
+					);
+				}
+				speakerCharacterId = commit.speakerCharacterId;
+				speakerName =
+					typeof commit.speakerName === 'string' && commit.speakerName ? commit.speakerName : member.label;
+			} else if (commit.speakerCharacterId != null) {
+				throw new Error('commitGeneratedTurn: only group chats carry a speakerCharacterId.');
+			}
 
 			if (commit.parentId) {
 				const parent = this.select<{ id: string }[]>('SELECT id FROM messages WHERE id = ?', [commit.parentId]);
@@ -1144,29 +1680,34 @@ class ServerDatabase {
 			}
 
 			const messageId = randomUUID();
-			this.insertMessage({
-				id: messageId,
-				chatId: commit.chatId,
-				parentId: commit.parentId,
-				// Stamped here rather than taken from the caller, for the same reason
-				// `insertAssistantMessage` stamps its own: the user's turn was written by a
-				// browser and this one by the server, and letting each supply its own clock puts
-				// a reply ahead of the message it answers whenever the two drift.
-				createdAt: Date.now(),
-				role: 'assistant',
-				content: commit.content,
-				thinking: commit.thinking,
-				model: commit.model,
-				provider: commit.provider,
-				tokensPrompt: commit.tokensPrompt,
-				tokensCompletion: commit.tokensCompletion,
-				finishReason: commit.finishReason,
-				generationMs: commit.generationMs,
-				firstTokenMs: commit.firstTokenMs,
-				reasoningMs: commit.reasoningMs,
-				lorebook: commit.lorebook,
-				siblingIndex: this.getNextSiblingIndex(commit.chatId, commit.parentId)
-			});
+			this.insertMessageWithTrustedSpeaker(
+				{
+					id: messageId,
+					chatId: commit.chatId,
+					parentId: commit.parentId,
+					// Stamped here rather than taken from the caller, for the same reason
+					// `insertAssistantMessage` stamps its own: the user's turn was written by a
+					// browser and this one by the server, and letting each supply its own clock puts
+					// a reply ahead of the message it answers whenever the two drift.
+					createdAt: Date.now(),
+					role: 'assistant',
+					content: commit.content,
+					thinking: commit.thinking,
+					model: commit.model,
+					provider: commit.provider,
+					tokensPrompt: commit.tokensPrompt,
+					tokensCompletion: commit.tokensCompletion,
+					finishReason: commit.finishReason,
+					generationMs: commit.generationMs,
+					firstTokenMs: commit.firstTokenMs,
+					reasoningMs: commit.reasoningMs,
+					lorebook: commit.lorebook,
+					siblingIndex: this.getNextSiblingIndex(commit.chatId, commit.parentId),
+					speakerCharacterId,
+					speakerName
+				},
+				speakerName
+			);
 
 			const pointers: Record<string, unknown> & { id: string } = { id: commit.chatId };
 			if (chat.active_leaf_id === commit.expectedLeafId) pointers.activeLeafId = messageId;
@@ -1384,7 +1925,7 @@ class ServerDatabase {
 		return this.inTransaction(() => {
 			const row = this.select<Record<string, unknown>[]>('SELECT * FROM chats WHERE id = ?', [chatId])[0];
 			if (!row) return null;
-			const chat = this.mapChat(row);
+			const chat = this.mapChat(row, this.groupMembersOfChat(chatId));
 			const rev = row.messages_rev as number;
 			if (sinceRev === null || sinceRev > rev) {
 				return { rev, chat, full: true, messages: this.getMessagesByChat(chatId) };
@@ -1553,8 +2094,8 @@ class ServerDatabase {
 	 *  are not the same chat. `thinking` deliberately does not: reasoning is the model's
 	 *  scratch paper, not the story. */
 	private hashChatTree(chatId: string): string {
-		const rows = this.select<{ id: string; parent_id: string | null; role: string; content: string; attachments_json: string | null; sibling_index: number }[]>(
-			'SELECT id, parent_id, role, content, attachments_json, sibling_index FROM messages WHERE chat_id = ?',
+		const rows = this.select<{ id: string; parent_id: string | null; role: string; content: string; attachments_json: string | null; speaker_character_id: string | null; speaker_name: string | null; sibling_index: number }[]>(
+			'SELECT id, parent_id, role, content, attachments_json, speaker_character_id, speaker_name, sibling_index FROM messages WHERE chat_id = ?',
 			[chatId]
 		);
 		const children = new Map<string | null, typeof rows>();
@@ -1580,7 +2121,7 @@ class ServerDatabase {
 			digest.set(
 				frame.row.id,
 				shortDigest(
-					`${frame.row.role}\u0001${frame.row.content}\u0002${frame.row.attachments_json ?? ''}\u0003${kidDigests.join('\u0004')}`
+					`${frame.row.role}\u0001${frame.row.content}\u0002${frame.row.attachments_json ?? ''}\u0003${frame.row.speaker_character_id ?? ''}\u0006${frame.row.speaker_name ?? ''}\u0007${kidDigests.join('\u0004')}`
 				)
 			);
 		}
@@ -1595,7 +2136,9 @@ class ServerDatabase {
 	 *  the panel promises "in the story you'd read", and a hit you can't see without a
 	 *  branch jump is worse than no hit. `snippet` is a window around the first match
 	 *  in the newest matching turn, so the row shows why it matched. */
-	searchChatMessages(query: string): Record<string, { hits: number; snippet: string }> {
+	searchChatMessages(
+		query: string
+	): Record<string, { hits: number; snippet: string; speakerCharacterId: string | null; speakerName: string | null }> {
 		const terms = query.trim().split(/\s+/).filter(Boolean).map(foldSearchText);
 		if (!terms.length) return {};
 
@@ -1607,20 +2150,40 @@ class ServerDatabase {
 		// heavy lifting, and everything after it is a check over what's left.
 		const needle = terms.reduce((a, b) => (b.length > a.length ? b : a));
 		const folded = foldSearchSql('content');
-		const rows = this.select<{ id: string; chat_id: string; content: string; created_at: number }[]>(
-			`SELECT id, chat_id, content, created_at FROM messages WHERE ${folded} LIKE ? ESCAPE '\\' ORDER BY created_at ASC`,
+		const rows = this.select<
+			{
+				id: string;
+				chat_id: string;
+				content: string;
+				created_at: number;
+				speaker_character_id: string | null;
+				speaker_name: string | null;
+			}[]
+		>(
+			`SELECT id, chat_id, content, created_at, speaker_character_id, speaker_name FROM messages WHERE ${folded} LIKE ? ESCAPE '\\' ORDER BY created_at ASC`,
 			[`%${escapeLike(needle)}%`]
 		);
 
-		const out: Record<string, { hits: number; snippet: string }> = {};
+		const out: Record<
+			string,
+			{ hits: number; snippet: string; speakerCharacterId: string | null; speakerName: string | null }
+		> = {};
 		for (const row of rows) {
 			if (!onPath.has(row.id)) continue;
 			const hay = foldSearchText(row.content);
 			if (!terms.every((t) => hay.includes(t))) continue;
-			const entry = (out[row.chat_id] ??= { hits: 0, snippet: '' });
+			const entry = (out[row.chat_id] ??= {
+				hits: 0,
+				snippet: '',
+				speakerCharacterId: null,
+				speakerName: null
+			});
 			entry.hits += 1;
-			// Rows arrive oldest-first, so the last one written wins: the newest hit.
+			// Rows arrive oldest-first, so the last one written wins: the newest hit, and
+			// its speaker travels beside the snippet it came from.
 			entry.snippet = snippetAround(row.content, hay.indexOf(terms[0]));
+			entry.speakerCharacterId = row.speaker_character_id ?? null;
+			entry.speakerName = row.speaker_name ?? null;
 		}
 		return out;
 	}
@@ -1715,9 +2278,11 @@ class ServerDatabase {
 			generation_ms: number | null;
 			first_token_ms: number | null;
 			reasoning_ms: number | null;
+			speaker_character_id: string | null;
 		}>(
 			`SELECT id, chat_id, role, content, created_at,
-			        tokens_prompt, tokens_completion, generation_ms, first_token_ms, reasoning_ms
+			        tokens_prompt, tokens_completion, generation_ms, first_token_ms, reasoning_ms,
+			        speaker_character_id
 			 FROM messages`
 		)) {
 			const words = countWords(row.content);
@@ -1755,7 +2320,10 @@ class ServerDatabase {
 			if (firstMessageAt === null || row.created_at < firstMessageAt) firstMessageAt = row.created_at;
 			if (lastMessageAt === null || row.created_at > lastMessageAt) lastMessageAt = row.created_at;
 
-			const characterId = characterOfChat.get(row.chat_id);
+			// A group answer belongs to the member who spoke it, never to every member of the
+			// cast; user/system turns in a group have no speaker and stay out of the cast tally,
+			// while still counting once in effort, story and activity above.
+			const characterId = row.speaker_character_id ?? characterOfChat.get(row.chat_id);
 			if (characterId) {
 				let entry = cast.get(characterId);
 				if (!entry) {
@@ -1859,7 +2427,67 @@ class ServerDatabase {
 	}
 
 	insertMessage(message: Record<string, unknown>): void {
+		// Generic write path (also exposed over RPC): a client may name the assistant turn's
+		// speaker but never its trusted historical label; that comes from the cast row here.
+		this.insertMessageWithTrustedSpeaker(message, null);
+	}
+
+	/**
+	 * The one internal insert path that may store a label captured at generation start.
+	 * Not bridged: `insertMessage` above ignores any client-supplied name, and only the
+	 * trusted `commitGeneratedTurn` path passes the server-captured label here.
+	 */
+	private insertMessageWithTrustedSpeaker(
+		message: Record<string, unknown>,
+		trustedSpeakerName: string | null
+	): void {
 		this.inTransaction(() => {
+			const chat = this.select<{ group_mode: string | null }[]>(
+				'SELECT group_mode FROM chats WHERE id = ?',
+				[message.chatId]
+			)[0];
+			if (!chat) throw new Error(`bumpMessagesRev: no chat ${String(message.chatId)}`);
+			const rawSpeakerId = message.speakerCharacterId;
+			const rawSpeakerName = message.speakerName;
+			if (rawSpeakerId !== undefined && rawSpeakerId !== null) {
+				if (typeof rawSpeakerId !== 'string' || !rawSpeakerId) {
+					throw new Error('insertMessage: speakerCharacterId must be a non-empty string or null.');
+				}
+			}
+			if (rawSpeakerName !== undefined && rawSpeakerName !== null) {
+				if (typeof rawSpeakerName !== 'string' || !rawSpeakerName) {
+					throw new Error('insertMessage: speakerName must be a non-empty string or null.');
+				}
+			}
+			let speakerCharacterId: string | null = null;
+			let speakerName: string | null = null;
+			if (chat.group_mode) {
+				if (message.role === 'assistant') {
+					if (typeof rawSpeakerId !== 'string' || !rawSpeakerId) {
+						throw new Error('insertMessage: a group assistant message needs speakerCharacterId.');
+					}
+					const member = this.select<{ label: string }[]>(
+						'SELECT label FROM chat_group_members WHERE chat_id = ? AND character_id = ?',
+						[message.chatId, rawSpeakerId]
+					)[0];
+					if (!member) {
+						throw new Error(
+							`insertMessage: character ${rawSpeakerId} is not a member of chat ${String(message.chatId)}.`
+						);
+					}
+					// The trusted caller's captured label wins; the generic RPC path reaches here
+					// with null and therefore stores the current cast label, never client text.
+					speakerCharacterId = rawSpeakerId;
+					speakerName =
+						typeof trustedSpeakerName === 'string' && trustedSpeakerName.trim()
+							? trustedSpeakerName
+							: member.label;
+				} else if (rawSpeakerId != null || rawSpeakerName != null) {
+					throw new Error('insertMessage: only assistant messages in a group chat carry a speaker.');
+				}
+			} else if (rawSpeakerId != null || rawSpeakerName != null) {
+				throw new Error('insertMessage: only group assistant messages carry a speaker.');
+			}
 			const rev = this.bumpMessagesRev(message.chatId as string);
 			// A live row may never sit shadowed by a tombstone: nothing in the app reuses a
 			// message id today, but if one ever comes back, a lingering tombstone would tell
@@ -1870,9 +2498,9 @@ class ServerDatabase {
 			]);
 			this.execute(
 				`INSERT INTO messages
-				 (id, chat_id, parent_id, role, content, persona_id, branch_label, thinking, attachments_json, created_at, edited_at, minor_edited_at, sprite_label,
+				 (id, chat_id, parent_id, role, content, persona_id, speaker_character_id, speaker_name, branch_label, thinking, attachments_json, created_at, edited_at, minor_edited_at, sprite_label,
 				  model, provider, tokens_prompt, tokens_completion, finish_reason, generation_ms, first_token_ms, reasoning_ms, lore_json, sibling_index, rev)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					message.id,
 					message.chatId,
@@ -1880,6 +2508,8 @@ class ServerDatabase {
 					message.role,
 					message.content,
 					message.personaId ?? null,
+					speakerCharacterId,
+					speakerName,
 					message.branchLabel ? JSON.stringify(message.branchLabel) : null,
 					message.thinking ?? null,
 					Array.isArray(message.attachments) && message.attachments.length
@@ -2532,6 +3162,13 @@ class ServerDatabase {
 	 *  and the refresh above) and read only by the refresh: the client never reads it back,
 	 *  which is why `mapChat` deliberately does not carry it. */
 	setChatSeededGreetings(chatId: string, greetings: string[]): void {
+		const chat = this.select<{ group_mode: string | null }[]>(
+			'SELECT group_mode FROM chats WHERE id = ?',
+			[chatId]
+		)[0];
+		if (chat?.group_mode) {
+			throw new Error('setChatSeededGreetings: group chats have no seeded greetings.');
+		}
 		this.execute('UPDATE chats SET seeded_greetings = ? WHERE id = ?', [JSON.stringify(greetings), chatId]);
 	}
 
@@ -2631,8 +3268,11 @@ class ServerDatabase {
 			[id]
 		)[0];
 		if (row?.type !== 'persona') {
-			this.execute('DELETE FROM character_library WHERE id = ?', [id]);
-			return null;
+			return this.inTransaction(() => {
+				this.detachCharacterFromGroups(id);
+				this.execute('DELETE FROM character_library WHERE id = ?', [id]);
+				return null;
+			});
 		}
 
 		// Ordered like getAllLibraryEntries, so the survivor that takes over is the one at the
@@ -2708,17 +3348,44 @@ class ServerDatabase {
 	}
 
 	deleteCharacterVersion(id: string): void {
+		const pinnedChats =
+			this.select<{ n: number }[]>('SELECT COUNT(*) AS n FROM chats WHERE character_version_id = ?', [id])[0]?.n ?? 0;
+		const pinnedMembers =
+			this.select<{ n: number }[]>(
+				'SELECT COUNT(*) AS n FROM chat_group_members WHERE character_version_id = ?',
+				[id]
+			)[0]?.n ?? 0;
+		if (pinnedChats + pinnedMembers > 0) {
+			throw new Error(
+				`deleteCharacterVersion: version ${id} is still bound to ${pinnedChats + pinnedMembers} chat or group membership${pinnedChats + pinnedMembers === 1 ? '' : 's'}. Repin them first.`
+			);
+		}
 		this.execute('DELETE FROM character_versions WHERE id = ?', [id]);
 	}
 
-	/** Pin every not-yet-pinned chat of a character to the given version. Runs once,
-	 *  when a character is first versioned: the chats played against the pre-version
-	 *  state get anchored to the baseline row so they keep exactly what they saw. */
+	/** Pin every not-yet-pinned chat and group membership of a character to the given
+	 *  version. Runs once, when a character is first versioned: chats and group members
+	 *  played against the pre-version state get anchored to the baseline row so they keep
+	 *  exactly what they saw. Affected groups advance their revision. */
 	pinUnpinnedChatsToVersion(entryId: string, versionId: string): void {
-		this.execute(
-			'UPDATE chats SET character_version_id = ? WHERE character_id = ? AND character_version_id IS NULL',
-			[versionId, entryId]
-		);
+		this.inTransaction(() => {
+			const affectedGroups = this.select<{ chat_id: string }[]>(
+				'SELECT DISTINCT chat_id FROM chat_group_members WHERE character_id = ? AND character_version_id IS NULL',
+				[entryId]
+			).map((row) => row.chat_id);
+			if (affectedGroups.length) {
+				this.execute(
+					'UPDATE chat_group_members SET character_version_id = ? WHERE character_id = ? AND character_version_id IS NULL',
+					[versionId, entryId]
+				);
+				const holes = affectedGroups.map(() => '?').join(', ');
+				this.execute(`UPDATE chats SET group_rev = group_rev + 1 WHERE id IN (${holes})`, affectedGroups);
+			}
+			this.execute(
+				'UPDATE chats SET character_version_id = ? WHERE character_id = ? AND character_version_id IS NULL',
+				[versionId, entryId]
+			);
+		});
 	}
 
 	private mapLibraryEntry(row: { id: string; type: string; data_json: string; is_favorite: number; created_at: number; updated_at: number }): unknown {
@@ -3533,6 +4200,8 @@ export const serverDb = new ServerDatabase();
 // is a compile error here rather than a device that quietly stops refreshing.
 export const MUTATION_SCOPES: Record<string, SyncScope> = {
 	insertChat: 'chats',
+	insertGroupChat: 'chats',
+	updateChatGroup: 'chats',
 	// Writes messages too, but carries 'chats' for the same reason duplicateChat does: the
 	// whole story arrives at once, and a chat-list reload is what another device needs. It is
 	// also the point of the method that this is ONE hint rather than one per turn.
@@ -3551,6 +4220,7 @@ export const MUTATION_SCOPES: Record<string, SyncScope> = {
 	// the open chat anywhere, so its memory loads on first open like any other chat's.
 	duplicateChat: 'chats',
 	insertMessage: 'messages',
+	appendGroupMessage: 'messages',
 	updateMessageContent: 'messages',
 	applyMessageContinuation: 'messages',
 	updateMessagePersona: 'messages',
