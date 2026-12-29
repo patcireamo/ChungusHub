@@ -149,6 +149,40 @@ describe('live sync (architecture/client-data-layer.md #2, architecture/server-c
 	});
 });
 
+describe('group chat contract', () => {
+	// Group data has no scope vocabulary of its own: creating, editing and writing a group
+	// ride the existing chats/messages scopes, so the client sync handlers and reconnect
+	// replay already cover them. What the compiler cannot see is a group write registered
+	// under the wrong scope (or none), which works locally and leaves every other device
+	// showing a stale cast or transcript until reload.
+	const mutationScopes = (): Map<string, string> => {
+		const source = block(
+			read('server', 'db.ts'),
+			/export const MUTATION_SCOPES[\s\S]*?\n\};/,
+			'MUTATION_SCOPES'
+		);
+		const entries = [...source.matchAll(/^\t([A-Za-z]+):\s*'([A-Za-z]+)'/gm)].map(
+			(m) => [m[1], m[2]] as const
+		);
+		expect(entries.length, 'found no mutation scopes, so the scan pattern is stale').toBeGreaterThan(0);
+		return new Map(entries);
+	};
+
+	test('every group write is a mutation on the existing chats or messages scope', () => {
+		const scopes = mutationScopes();
+		expect(scopes.get('insertGroupChat')).toBe('chats');
+		expect(scopes.get('updateChatGroup')).toBe('chats');
+		expect(scopes.get('appendGroupMessage')).toBe('messages');
+	});
+
+	test('the client proxy names all three group write methods', () => {
+		const proxy = read('src', 'lib', 'services', 'database.ts');
+		for (const method of ['insertGroupChat', 'updateChatGroup', 'appendGroupMessage']) {
+			expect(proxy, `database.ts has no proxy call for ${method}`).toContain(`'${method}'`);
+		}
+	});
+});
+
 describe('notification contract (architecture/ui-shell-settings.md)', () => {
 	/** Every `toastStore.<tone>(…)` / `failureText(…)` call in `src`, as its raw argument text.
 	 *  Statements end at the first `);`, which none of these calls contains. */

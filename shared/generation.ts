@@ -20,6 +20,14 @@ export interface GenerationCommit {
 	lorebook: unknown;
 	/** Ids of the 'once' steering notes this prompt resolved, spent inside the commit. */
 	spendSteeringIds: string[];
+	/** Group chats: the cast member chosen to answer this turn. Validated against the
+	 *  chat's membership and version bindings before the provider is called. */
+	speakerCharacterId?: string;
+	/** Group chats: the group revision the request was prepared against. */
+	expectedGroupRev?: number;
+	/** Group chats: the label captured server-side at request start. A value sent by a
+	 *  client is ignored and replaced before the turn is committed. */
+	speakerName?: string;
 }
 
 /** Whether an inbound placement is shaped like one. Every field is checked, `spendSteeringIds`
@@ -36,6 +44,13 @@ export function isGenerationCommit(value: unknown): value is GenerationCommit {
 		(c.expectedLeafId === null || typeof c.expectedLeafId === 'string') &&
 		typeof c.claimsRoot === 'boolean' &&
 		Array.isArray(c.spendSteeringIds) &&
-		c.spendSteeringIds.every((id) => typeof id === 'string')
+		c.spendSteeringIds.every((id) => typeof id === 'string') &&
+		(c.speakerCharacterId === undefined ||
+			(typeof c.speakerCharacterId === 'string' && c.speakerCharacterId.length > 0)) &&
+		(c.expectedGroupRev === undefined ||
+			(typeof c.expectedGroupRev === 'number' &&
+				Number.isInteger(c.expectedGroupRev) &&
+				c.expectedGroupRev >= 0)) &&
+		(c.speakerName === undefined || typeof c.speakerName === 'string')
 	);
 }

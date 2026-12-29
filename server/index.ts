@@ -128,9 +128,9 @@ interface LiveGeneration {
 	dropTimer: ReturnType<typeof setTimeout> | null;
 	/** Debug label ('chat', 'memory', …), for the line logged if the answer is dropped. */
 	source: string;
-	/** The chat this generation will write a turn into, for the single-flight rule below.
-	 *  Null for every call that writes nothing. */
-	commitChatId: string | null;
+	/** The resolved placement this generation will write into, for the single-flight rule
+	 *  below and the commit at the end. Null for every call that writes nothing. */
+	commit: GenerationCommit | null;
 	/** When the request went out, for `handleLlmStatus`. Wall clock rather than the monotonic
 	 *  one the timings use, because this number is answered to a client rather than measured:
 	 *  the elapsed time is computed here and sent, so the two clocks never have to agree. */
@@ -935,11 +935,15 @@ async function handleApi(req: Request, url: URL, clientIp: string | null): Promi
 		if (method === 'updateLibraryEntry' && Array.isArray(result) && result.length > 0) {
 			broadcastSync('messages', null);
 		}
-		// Deleting the active persona hands the role to a survivor (server/db.ts holds the
-		// one-persona floor), which is a settings write on top of a library one. Every client
-		// hears it, the writer included: its own copy of who "you" are is now wrong.
-		if (method === 'deleteLibraryEntry' && typeof result === 'string') {
-			broadcastSync('settings', null);
+		if (method === 'deleteLibraryEntry') {
+			// A deleted card also loses its membership in every group holding it (db bumps each
+			// affected group's revision), so chats refresh on every device. This covers bulk
+			// deletes too, which call this method once per selected entry.
+			broadcastSync('chats', null);
+			// Deleting the active persona hands the role to a survivor (server/db.ts holds the
+			// one-persona floor), which is a settings write on top of a library one. Every client
+			// hears it, the writer included: its own copy of who "you" are is now wrong.
+			if (typeof result === 'string') broadcastSync('settings', null);
 		}
 		return json({ result });
 	}
@@ -1221,6 +1225,169 @@ async function handleApi(req: Request, url: URL, clientIp: string | null): Promi
 
 // ===== WebSocket message handling (sync + LLM streaming) =====
 
+interface StoredGroupMember {
+	characterId: string;
+	characterVersionId: string | null;
+	label: string;
+}
+
+interface StoredChatPlacement {
+	id: string;
+	activeLeafId?: string | null;
+	groupMode?: string | null;
+	groupRev?: number;
+	groupMembers?: StoredGroupMember[];
+	characterId?: string | null;
+	characterVersionId?: string | null;
+}
+
+/**
+ * Validate a committing request BEFORE the provider is called and capture what the commit
+ * will store. A bad placement must never cost a model call: the chat, parent, group
+ * membership, character card/version bindings and group revision are all checked here.
+ * The returned commit carries the server-resolved `speakerName`; a client-supplied name is
+ * always replaced (never trusted).
+ */
+function resolveGenerationCommit(
+	commit: GenerationCommit
+): { ok: true; commit: GenerationCommit } | { ok: false; error: string } {
+	const chat = serverDb.getChat(commit.chatId) as StoredChatPlacement | null;
+	if (!chat) {
+		return { ok: false, error: `Generation placement names chat ${commit.chatId}, which does not exist.` };
+	}
+
+	let speakerCharacterId: string | undefined;
+	let speakerName: string | undefined;
+
+	if (chat.groupMode) {
+		if (commit.expectedGroupRev === undefined) {
+			return {
+				ok: false,
+				error: `Group chat ${commit.chatId} needs expectedGroupRev on a committing generation.`
+			};
+		}
+		const currentRev = chat.groupRev ?? 0;
+		if (commit.expectedGroupRev !== currentRev) {
+			return {
+				ok: false,
+				error: `Group ${commit.chatId} changed since this reply was prepared (expected group revision ${commit.expectedGroupRev}, current ${currentRev}). Reload the group and try again.`
+			};
+		}
+		const currentLeaf = chat.activeLeafId ?? null;
+		const expectedLeaf = commit.expectedLeafId ?? null;
+		if (expectedLeaf !== currentLeaf) {
+			return {
+				ok: false,
+				error: `Group ${commit.chatId} moved to another branch since this reply was prepared (expected leaf ${expectedLeaf ?? 'none'}, current ${currentLeaf ?? 'none'}). Reload the group and try again.`
+			};
+		}
+		if (!commit.speakerCharacterId) {
+			return { ok: false, error: `A group chat generation needs speakerCharacterId.` };
+		}
+		const member = (chat.groupMembers ?? []).find(
+			(entry) => entry.characterId === commit.speakerCharacterId
+		);
+		if (!member) {
+			return {
+				ok: false,
+				error: `Character ${commit.speakerCharacterId} is not a member of group ${chat.id}. Open Manage group to repair the cast.`
+			};
+		}
+		const entry = serverDb.getLibraryEntry(member.characterId) as { type?: string } | null;
+		if (!entry || entry.type !== 'character') {
+			return {
+				ok: false,
+				error: `The character card for group member ${member.characterId} is missing. Open Manage group to repair the cast.`
+			};
+		}
+		if (member.characterVersionId != null) {
+			const version = serverDb.getCharacterVersion(member.characterVersionId) as {
+				entryId?: string;
+			} | null;
+			if (!version || version.entryId !== member.characterId) {
+				return {
+					ok: false,
+					error: `The character version pinned for group member ${member.characterId} is invalid. Open Manage group to repair the cast.`
+				};
+			}
+		} else {
+			const versions = serverDb.getCharacterVersionsByEntry(member.characterId) as unknown[];
+			if (Array.isArray(versions) && versions.length > 0) {
+				return {
+					ok: false,
+					error: `Group member ${member.characterId} has no pinned character version. Open Manage group to repair the cast.`
+				};
+			}
+		}
+		if (typeof member.label !== 'string' || !member.label.trim()) {
+			return {
+				ok: false,
+				error: `Group member ${member.characterId} has no label. Open Manage group to repair the cast.`
+			};
+		}
+		speakerCharacterId = member.characterId;
+		speakerName = member.label;
+	} else {
+		if (commit.speakerCharacterId !== undefined) {
+			return { ok: false, error: 'Only group chats carry a speakerCharacterId.' };
+		}
+		if (commit.expectedGroupRev !== undefined) {
+			return { ok: false, error: 'Only group chats carry expectedGroupRev.' };
+		}
+		if (chat.characterId) {
+			const entry = serverDb.getLibraryEntry(chat.characterId) as { type?: string } | null;
+			if (!entry || entry.type !== 'character') {
+				return {
+					ok: false,
+					error: `The character card for chat ${chat.id} is missing.`
+				};
+			}
+		}
+		if (chat.characterVersionId) {
+			if (!chat.characterId) {
+				return {
+					ok: false,
+					error: `Chat ${chat.id} is pinned to a character version without a character card.`
+				};
+			}
+			const version = serverDb.getCharacterVersion(chat.characterVersionId) as {
+				entryId?: string;
+			} | null;
+			if (!version || version.entryId !== chat.characterId) {
+				return {
+					ok: false,
+					error: `Chat ${chat.id} is pinned to a character version that does not belong to its character. Repin the version and try again.`
+				};
+			}
+		}
+	}
+
+	if (commit.parentId !== null) {
+		const parent = serverDb.getMessage(commit.parentId) as { chatId?: string } | null;
+		if (!parent) {
+			return { ok: false, error: `Generation parent message ${commit.parentId} does not exist.` };
+		}
+		if (parent.chatId !== commit.chatId) {
+			return {
+				ok: false,
+				error: `Generation parent message ${commit.parentId} belongs to another chat.`
+			};
+		}
+	}
+
+	const resolved: GenerationCommit = { ...commit };
+	if (chat.groupMode) {
+		resolved.speakerCharacterId = speakerCharacterId;
+		resolved.speakerName = speakerName;
+		resolved.expectedGroupRev = commit.expectedGroupRev;
+	} else {
+		delete resolved.speakerCharacterId;
+		delete resolved.speakerName;
+		delete resolved.expectedGroupRev;
+	}
+	return { ok: true, commit: resolved };
+}
+
 /**
  * A reply and an opening scene are written HERE, because the page that asked for them may
  * never come back: a phone whose browser is discarded loses the request id with the tab, and
@@ -1255,7 +1422,7 @@ function commitGeneration(
 	// has nothing worth a row.
 	if (result.finishReason === 'cancelled' && !result.content.trim()) return null;
 
-	const landed = serverDb.commitGeneratedTurn({
+	const payload = {
 		chatId: commit.chatId,
 		parentId: commit.parentId,
 		expectedLeafId: commit.expectedLeafId,
@@ -1271,8 +1438,12 @@ function commitGeneration(
 		firstTokenMs: timings.firstTokenMs,
 		reasoningMs: timings.reasoningMs,
 		lorebook: commit.lorebook ?? null,
-		spendSteeringIds: commit.spendSteeringIds
-	});
+		spendSteeringIds: commit.spendSteeringIds,
+		speakerCharacterId: commit.speakerCharacterId,
+		expectedGroupRev: commit.expectedGroupRev,
+		speakerName: commit.speakerName
+	};
+	const landed = serverDb.commitGeneratedTurn(payload);
 	if (!landed) return null;
 
 	broadcastSync('messages', null);
@@ -1329,15 +1500,27 @@ async function handleLlm(ws: ServerWebSocket<SocketData>, msg: {
 		ws.send(JSON.stringify({ t: 'llm-error', id: msg.id, message: 'Duplicate request id: this request is already running.' }));
 		return;
 	}
+	// Validate the placement against the live database BEFORE the provider is called: a
+	// missing chat, parent, membership, card/version binding or stale group revision must
+	// cost no model call. This also captures the server-side speaker label for the commit.
+	let resolvedCommit: GenerationCommit | null = null;
+	if (msg.commit) {
+		const checked = resolveGenerationCommit(msg.commit);
+		if (!checked.ok) {
+			ws.send(JSON.stringify({ t: 'llm-error', id: msg.id, message: checked.error }));
+			return;
+		}
+		resolvedCommit = checked.commit;
+	}
 	// One turn at a time per chat, and only for the calls that write one. A generation
 	// outlives the page that asked for it, so a reader whose tab was discarded can reopen the
 	// story, find it looking idle because the reply has not landed yet, and send again. Both
 	// would commit, and the chat would hold two replies to one message. The composer's own
 	// lock cannot see this: it belongs to a page that no longer exists. Engine calls stay
 	// unlocked, since memory folding a chat while a reply is written into it is ordinary.
-	if (msg.commit) {
+	if (resolvedCommit) {
 		for (const live of generations.values()) {
-			if (live.commitChatId === msg.commit.chatId && !live.settled) {
+			if (live.commit?.chatId === resolvedCommit.chatId && !live.settled) {
 				ws.send(
 					JSON.stringify({
 						t: 'llm-error',
@@ -1358,7 +1541,7 @@ async function handleLlm(ws: ServerWebSocket<SocketData>, msg: {
 		settled: null,
 		dropTimer: null,
 		source: msg.source ?? 'completion',
-		commitChatId: msg.commit?.chatId ?? null,
+		commit: resolvedCommit,
 		startedAt: Date.now()
 	};
 	generations.set(msg.id, gen);
@@ -1402,40 +1585,58 @@ async function handleLlm(ws: ServerWebSocket<SocketData>, msg: {
 	let thinkingLastAt: number | null = null;
 
 	try {
-		const result = await complete(msg.connectionId, msg.provider, {
-			model: msg.model,
-			messages: msg.messages,
-			maxTokens: msg.maxTokens,
-			temperature: msg.temperature,
-			params: msg.params,
-			tuning: msg.tuning,
-			routing: msg.routing,
-			signal: controller.signal,
-			// Only wire the callbacks when streaming: their presence is what makes the
-			// provider issue a streaming request, so stream:false genuinely asks the API for
-			// a single non-streamed completion instead of just muting tokens. Every token is
-			// KEPT whatever `deliver` says, so a page that was not listening for one can
-			// still be handed it; only the frame is withheld, for a caller that reads none.
-			onToken: stream
-				? (token) => {
-						firstTokenAt ??= performance.now();
-						gen.content += token;
-						if (deliver) emitGeneration(gen, { t: 'llm-token', id: msg.id, token });
-					}
-				: undefined,
-			onThinkingToken: stream
-				? (token) => {
-						// Reasoning counts as the model speaking: on a model that thinks first, its
-						// first thinking token IS the moment the wait ended.
-						const at = performance.now();
-						firstTokenAt ??= at;
-						thinkingFirstAt ??= at;
-						thinkingLastAt = at;
-						gen.thinking += token;
-						if (deliver) emitGeneration(gen, { t: 'llm-thinking', id: msg.id, token });
-					}
-				: undefined
-		});
+		let result: LlmCompletionResult;
+		try {
+			result = await complete(msg.connectionId, msg.provider, {
+				model: msg.model,
+				messages: msg.messages,
+				maxTokens: msg.maxTokens,
+				temperature: msg.temperature,
+				params: msg.params,
+				tuning: msg.tuning,
+				routing: msg.routing,
+				signal: controller.signal,
+				// Only wire the callbacks when streaming: their presence is what makes the
+				// provider issue a streaming request, so stream:false genuinely asks the API for
+				// a single non-streamed completion instead of just muting tokens. Every token is
+				// KEPT whatever `deliver` says, so a page that was not listening for one can
+				// still be handed it; only the frame is withheld, for a caller that reads none.
+				onToken: stream
+					? (token) => {
+							firstTokenAt ??= performance.now();
+							gen.content += token;
+							if (deliver) emitGeneration(gen, { t: 'llm-token', id: msg.id, token });
+						}
+					: undefined,
+				onThinkingToken: stream
+					? (token) => {
+							// Reasoning counts as the model speaking: on a model that thinks first, its
+							// first thinking token IS the moment the wait ended.
+							const at = performance.now();
+							firstTokenAt ??= at;
+							thinkingFirstAt ??= at;
+							thinkingLastAt = at;
+							gen.thinking += token;
+							if (deliver) emitGeneration(gen, { t: 'llm-thinking', id: msg.id, token });
+						}
+					: undefined
+			});
+		} catch (error) {
+			// A stop before the provider has even sent response headers aborts fetch itself.
+			// The public provider contract is that a stopped generation RESOLVES with what it
+			// streamed (empty here), so Stop never surfaces as an error frame.
+			if (!controller.signal.aborted && !(error instanceof Error && error.name === 'AbortError')) {
+				throw error;
+			}
+			result = {
+				content: gen.content.trim(),
+				thinking: gen.thinking.trim() || null,
+				finishReason: 'cancelled',
+				usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+				model: msg.model,
+				provider: msg.provider
+			};
+		}
 		// The debug log records the GENERATION, and it is filed before the commit on purpose:
 		// the model answered and was paid whether or not the reply found a home, so a commit
 		// that throws (a parent deleted mid-write) must not turn this into an error row with
@@ -1457,8 +1658,8 @@ async function handleLlm(ws: ServerWebSocket<SocketData>, msg: {
 			if (promptLog.patchResult(msg.id, res)) broadcastPromptLog({ type: 'result', id: msg.id, result: res });
 		}
 		// Before the frame that announces it, so a page told the turn is done can read it.
-		const landed = msg.commit
-			? commitGeneration(msg.commit, result, {
+		const landed = gen.commit
+			? commitGeneration(gen.commit, result, {
 					generationMs: Math.round(performance.now() - startedAt),
 					firstTokenMs: firstTokenAt === null ? null : Math.round(firstTokenAt - startedAt),
 					reasoningMs:
@@ -1557,10 +1758,22 @@ function handleLlmStatus(ws: ServerWebSocket<SocketData>, msg: { id?: unknown; c
 	const wanted = new Set(
 		Array.isArray(msg.chatIds) ? msg.chatIds.filter((c): c is string => typeof c === 'string') : []
 	);
-	const running: { chatId: string; requestId: string; runningMs: number }[] = [];
+	const running: {
+		chatId: string;
+		requestId: string;
+		runningMs: number;
+		speakerCharacterId: string | null;
+		speakerName: string | null;
+	}[] = [];
 	for (const [requestId, gen] of generations) {
-		if (gen.settled || !gen.commitChatId || !wanted.has(gen.commitChatId)) continue;
-		running.push({ chatId: gen.commitChatId, requestId, runningMs: Date.now() - gen.startedAt });
+		if (gen.settled || !gen.commit || !wanted.has(gen.commit.chatId)) continue;
+		running.push({
+			chatId: gen.commit.chatId,
+			requestId,
+			runningMs: Date.now() - gen.startedAt,
+			speakerCharacterId: gen.commit.speakerCharacterId ?? null,
+			speakerName: gen.commit.speakerName ?? null
+		});
 	}
 	ws.send(JSON.stringify({ t: 'llm-status-result', id: msg.id, running }));
 }

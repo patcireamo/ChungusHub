@@ -71,6 +71,41 @@ function addMessage(chatId: string, parentId: string | null, role: string, sibli
 	return id;
 }
 
+function addCharacter(name: string): string {
+	const id = crypto.randomUUID();
+	serverDb.insertLibraryEntry({
+		id,
+		type: 'character',
+		identity: { name },
+		data: { traits: {} },
+		isFavorite: false,
+		createdAt: (clock += 1),
+		updatedAt: clock
+	});
+	return id;
+}
+
+function makeGroup(names: string[]): { chatId: string; characterIds: string[] } {
+	const characterIds = names.map((name) => addCharacter(name));
+	const chat = {
+		id: crypto.randomUUID(),
+		title: 'Group',
+		createdAt: (clock += 1000),
+		updatedAt: clock,
+		rootMessageId: null,
+		activeLeafId: null,
+		canonLeafId: null,
+		settings: null,
+		characterId: null,
+		characterVersionId: null,
+		isFavorite: false,
+		featureState: null,
+		groupMode: 'rotate'
+	};
+	serverDb.insertGroupChat(chat, characterIds);
+	return { chatId: chat.id, characterIds };
+}
+
 function addSteeringNote(chatId: string, mode: 'once' | 'pinned'): string {
 	const id = crypto.randomUUID();
 	serverDb.insertSteeringNote({
@@ -203,5 +238,115 @@ describe('commitGeneratedTurn (architecture/server-core.md, the generation map)'
 		// listing it under Recent as though it had been consumed.
 		expect(landed.spentSteeringIds).toEqual([]);
 		expect(serverDb.getAllSteeringNotes().some((n: { id: string }) => n.id === note)).toBe(true);
+	});
+
+	test('a group reply stores its speaker and the group label the server resolved', () => {
+		const { chatId, characterIds } = makeGroup(['Lila', 'Elara']);
+		const userTurn = addMessage(chatId, null, 'user');
+		serverDb.updateChatActiveLeaf(chatId, userTurn);
+		const before = serverDb.getChat(chatId) as any;
+
+		const landed = serverDb.commitGeneratedTurn(
+			commit({
+				chatId,
+				parentId: userTurn,
+				expectedLeafId: userTurn,
+				content: 'I have the key.',
+				speakerCharacterId: characterIds[0],
+				expectedGroupRev: before.groupRev
+			})
+		);
+
+		const row = serverDb.getMessage(landed.messageId) as any;
+		expect(row.speakerCharacterId).toBe(characterIds[0]);
+		expect(row.speakerName).toBe('Lila');
+		expect(row.role).toBe('assistant');
+		expect((serverDb.getChat(chatId) as any).activeLeafId).toBe(landed.messageId);
+		// Writing a turn does not edit the cast, so the group revision stays where it was.
+		expect((serverDb.getChat(chatId) as any).groupRev).toBe(before.groupRev);
+	});
+
+	test('a group reply stores the label captured server-side instead of re-reading the cast', () => {
+		const { chatId, characterIds } = makeGroup(['Lila', 'Elara']);
+		const userTurn = addMessage(chatId, null, 'user');
+		serverDb.updateChatActiveLeaf(chatId, userTurn);
+		const before = serverDb.getChat(chatId) as any;
+
+		const landed = serverDb.commitGeneratedTurn(
+			commit({
+				chatId,
+				parentId: userTurn,
+				expectedLeafId: userTurn,
+				speakerCharacterId: characterIds[0],
+				expectedGroupRev: before.groupRev,
+				speakerName: 'Lila at request start'
+			})
+		);
+
+		const row = serverDb.getMessage(landed.messageId) as any;
+		expect(row.speakerCharacterId).toBe(characterIds[0]);
+		expect(row.speakerName).toBe('Lila at request start');
+	});
+
+	test('a group commit refuses missing speakers, non-members and stale revisions without writing a row', () => {
+		const { chatId, characterIds } = makeGroup(['Lila', 'Elara']);
+		const userTurn = addMessage(chatId, null, 'user');
+		serverDb.updateChatActiveLeaf(chatId, userTurn);
+		const chat = serverDb.getChat(chatId) as any;
+		const countBefore = (serverDb.getMessagesByChat(chatId) as any[]).length;
+
+		expect(() =>
+			serverDb.commitGeneratedTurn(
+				commit({
+					chatId,
+					parentId: userTurn,
+					expectedLeafId: userTurn,
+					expectedGroupRev: chat.groupRev
+				})
+			)
+		).toThrow(/speakerCharacterId/);
+		expect(() =>
+			serverDb.commitGeneratedTurn(
+				commit({
+					chatId,
+					parentId: userTurn,
+					expectedLeafId: userTurn,
+					speakerCharacterId: crypto.randomUUID(),
+					expectedGroupRev: chat.groupRev
+				})
+			)
+		).toThrow(/not a member/);
+		expect(() =>
+			serverDb.commitGeneratedTurn(
+				commit({
+					chatId,
+					parentId: userTurn,
+					expectedLeafId: userTurn,
+					speakerCharacterId: characterIds[0],
+					expectedGroupRev: chat.groupRev + 1
+				})
+			)
+		).toThrow(/group revision conflict/);
+
+		expect((serverDb.getMessagesByChat(chatId) as any[]).length).toBe(countBefore);
+		expect((serverDb.getChat(chatId) as any).activeLeafId).toBe(userTurn);
+	});
+
+	test('a single chat refuses a group speaker instead of mixing the two models', () => {
+		const chatId = makeChat();
+		const userTurn = addMessage(chatId, null, 'user');
+		serverDb.updateChatActiveLeaf(chatId, userTurn);
+
+		expect(() =>
+			serverDb.commitGeneratedTurn(
+				commit({
+					chatId,
+					parentId: userTurn,
+					expectedLeafId: userTurn,
+					speakerCharacterId: crypto.randomUUID()
+				})
+			)
+		).toThrow(/only group chats/i);
+		expect((serverDb.getMessagesByChat(chatId) as any[]).length).toBe(1);
 	});
 });

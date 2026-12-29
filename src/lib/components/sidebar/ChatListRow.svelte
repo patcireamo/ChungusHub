@@ -18,9 +18,9 @@
 	interface Props {
 		chat: Chat;
 		stats: ChatListStats | null;
-		/** The face this row wears: the bound character globally, the chat's persona
-		 *  inside one character's list (where every row is the same character). */
-		member: ChatCastMember | null;
+		/** The faces this row wears: the bound character, the ordered group cast, or the
+		 *  chat's persona inside one character's list (where single rows share a face). */
+		members: ChatCastMember[];
 		isActive: boolean;
 		isSelected: boolean;
 		/** How many chats share this one's content (0 = unique, 2+ = one of a twin set). */
@@ -49,7 +49,7 @@
 	let {
 		chat,
 		stats,
-		member,
+		members,
 		isActive,
 		isSelected,
 		twinCount,
@@ -136,8 +136,8 @@
 			</span>
 		{/if}
 		<div class="chat-row-face">
-			{#if member}
-				<ChatAvatars members={[member]} size={34} max={1} />
+			{#if members.length}
+				<ChatAvatars members={members} size={34} max={3} />
 			{:else}
 				<div class="chat-row-orb"><Icon name="chat" class="w-4 h-4" /></div>
 			{/if}

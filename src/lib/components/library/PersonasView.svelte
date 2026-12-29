@@ -169,13 +169,29 @@
 	// clears the flow; the Library is handed back after.) Outside the flow the same press is
 	// the app-level choice: the persona new chats start as.
 	async function handleSelectEntry(id: string) {
-		const characterId = uiStore.newChatStep === 'persona' ? uiStore.newChatCharacterId : null;
-		if (!characterId) {
-			personaStore.setActive(id);
+		if (uiStore.newChatStep === 'persona') {
+			const characterId = uiStore.newChatCharacterId;
+			if (!uiStore.newChatGroupMode && !characterId) {
+				personaStore.setActive(id);
+				return;
+			}
+			try {
+				if (uiStore.newChatGroupMode) {
+					await chatStore.createGroupChat({
+						characterIds: uiStore.newChatCharacterIds,
+						personaId: id
+					});
+				} else {
+					await chatStore.createChat({ characterId: characterId!, personaId: id });
+				}
+			} catch (error) {
+				toastStore.failed('create that chat', error);
+				return;
+			}
+			uiStore.closeLibrary();
 			return;
 		}
-		await chatStore.createChat({ characterId, personaId: id });
-		uiStore.closeLibrary();
+		personaStore.setActive(id);
 	}
 
 	// Open the editor, wired to the per-card edit button. The editor renders centered
@@ -441,7 +457,13 @@
 			</div>
 		</BrowsePopover>
 
-		<button type="button" class="brw-new" onclick={handleCreateNew} title="New persona">
+		<button
+			type="button"
+			class="brw-new"
+			onclick={handleCreateNew}
+			title="New persona"
+			aria-label="New persona"
+		>
 			<Icon name="plus" class="w-4 h-4" />
 			<span class="brw-new-label">New</span>
 		</button>

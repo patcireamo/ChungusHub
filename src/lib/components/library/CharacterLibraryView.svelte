@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
+	import { characterLibraryStore, chatCharacterIds } from '$lib/stores/characterLibrary.svelte';
 	import { chatStore } from '$lib/stores/chat.svelte';
 	import { db } from '$lib/services/database';
 	import { chatCastStore } from '$lib/stores/chatCast.svelte';
@@ -273,19 +273,21 @@
 	// Per-character chat stats feeding the chat-aware sorts. lastActivity comes
 	// from the last real user message. Creating a chat or seeding greetings does
 	// NOT count as "talked", so never-talked characters sink to the bottom of Recent.
+	// Group chats count for every member of their cast.
 	let chatStats = $derived.by(() => {
 		const map = new Map<string, ChatStats>();
 		for (const chat of chatStore.chats) {
-			if (!chat.characterId) continue;
 			const messages = messageCounts[chat.id] ?? 0;
 			const talked = lastTalked[chat.id] ?? 0;
-			const cur = map.get(chat.characterId);
-			if (cur) {
-				cur.chats += 1;
-				cur.messages += messages;
-				if (talked > cur.lastActivity) cur.lastActivity = talked;
-			} else {
-				map.set(chat.characterId, { chats: 1, messages, lastActivity: talked });
+			for (const characterId of chatCharacterIds(chat)) {
+				const cur = map.get(characterId);
+				if (cur) {
+					cur.chats += 1;
+					cur.messages += messages;
+					if (talked > cur.lastActivity) cur.lastActivity = talked;
+				} else {
+					map.set(characterId, { chats: 1, messages, lastActivity: talked });
+				}
 			}
 		}
 		return map;
@@ -319,12 +321,36 @@
 		processedEntries.slice((safePage - 1) * perPage, safePage * perPage)
 	);
 
+	// Group creation and add-character mode pick ordered members instead of opening a chat.
+	let groupPicking = $derived(
+		uiStore.newChatStep === 'character' &&
+			(uiStore.newChatGroupMode || !!uiStore.newChatAddChatId)
+	);
+	let addTargetChat = $derived(
+		uiStore.newChatAddChatId
+			? (chatStore.chats.find((chat) => chat.id === uiStore.newChatAddChatId) ?? null)
+			: null
+	);
+	let existingGroupIds = $derived(
+		new Set((addTargetChat?.groupMembers ?? []).map((member) => member.characterId))
+	);
+	let groupSelectedIds = $derived(new Set(uiStore.newChatCharacterIds));
+
+	function handleGroupToggle(id: string) {
+		if (existingGroupIds.has(id)) return;
+		uiStore.toggleGroupCharacter(id);
+	}
+
 	// Primary click opens the character's chat. When the library can't dock
 	// beside the chat (narrow window / phone), it renders as an overlay covering
 	// the chat it just opened. Close it so the chat is actually visible.
 	// During the New chat flow the pick advances the flow instead (on to the
 	// persona step); no chat opens or is created yet.
 	async function handleSelectEntry(id: string) {
+		if (uiStore.newChatGroupMode) {
+			if (uiStore.newChatStep === 'character') handleGroupToggle(id);
+			return;
+		}
 		if (uiStore.newChatStep) {
 			uiStore.advanceNewChat(id);
 			return;
@@ -409,7 +435,7 @@
 		if (!deleteTargetUsage || deleteTargetUsage.castCount === 0) {
 			return base;
 		}
-		return `${base} It is bound to ${deleteTargetUsage.chatCount} chat(s); those chats will be left without a character.`;
+		return `${base} It is used in ${deleteTargetUsage.chatCount} chat(s) (${deleteTargetUsage.castCount} reference(s)); those references will be removed.`;
 	});
 
 	async function handleDelete(id: string) {
@@ -423,7 +449,7 @@
 		deleteTargetId = null;
 		deleteTargetUsage = null;
 		const usage = await characterLibraryStore.deleteEntry(id);
-		chatStore.unbindCharacterFromChats(usage.chatIds);
+		chatStore.unbindCharacterFromChats(usage.chatIds, [id]);
 	}
 
 	async function handleCreateNew() {
@@ -590,7 +616,7 @@
 		const base = `Delete ${n} character${n === 1 ? '' : 's'}? This cannot be undone.`;
 		if (!bulkDeleteUsage || bulkDeleteUsage.boundCount === 0) return base;
 		const { boundCount, chatCount } = bulkDeleteUsage;
-		return `${base} ${boundCount} of them ${boundCount === 1 ? 'is' : 'are'} bound to ${chatCount} chat(s); those chats will be left without a character.`;
+		return `${base} ${boundCount} of them ${boundCount === 1 ? 'is' : 'are'} used in ${chatCount} chat(s); those references will be removed.`;
 	});
 
 	async function openBulkDelete() {
@@ -604,7 +630,7 @@
 		bulkDeleteOpen = false;
 		bulkDeleteUsage = null;
 		const unboundChatIds = await characterLibraryStore.deleteEntries(ids);
-		chatStore.unbindCharacterFromChats(unboundChatIds);
+		chatStore.unbindCharacterFromChats(unboundChatIds, ids);
 		toastStore.success(`Deleted ${ids.length} character${ids.length === 1 ? '' : 's'}`);
 		clearSelection();
 	}
@@ -962,7 +988,13 @@
 				</button>
 			</BrowsePopover>
 
-			<button type="button" class="brw-new" onclick={handleCreateNew} title="New character">
+			<button
+				type="button"
+				class="brw-new"
+				onclick={handleCreateNew}
+				title="New character"
+				aria-label="New character"
+			>
 				<Icon name="plus" class="w-4 h-4" />
 				<span class="brw-new-label">New</span>
 			</button>
@@ -1006,7 +1038,7 @@
 		<!-- Bulk selection bar: exit + count + scope links on the left, three actions
 		     on the right (favorite menu, tag editor, delete). Labels appear when the
 		     container has room; Esc leaves the mode. -->
-		{#if selectionMode}
+		{#if selectionMode && !groupPicking}
 			<div class="brw-bulk">
 				<button
 					type="button"
@@ -1209,9 +1241,11 @@
 					{#each paginatedEntries as entry (entry.id)}
 						<LibraryCompactCard
 							{entry}
-							{selectionMode}
-							selected={selectedIds.has(entry.id)}
-							onToggleSelect={toggleSelect}
+							selectionMode={groupPicking || selectionMode}
+							selected={groupPicking
+								? groupSelectedIds.has(entry.id) || existingGroupIds.has(entry.id)
+								: selectedIds.has(entry.id)}
+							onToggleSelect={groupPicking ? handleGroupToggle : toggleSelect}
 							onSelect={handleSelectEntry}
 							onEdit={handleEditEntry}
 							onDuplicate={handleDuplicate}
@@ -1230,9 +1264,11 @@
 					{#each paginatedEntries as entry (entry.id)}
 						<LibraryGalleryCard
 							{entry}
-							{selectionMode}
-							selected={selectedIds.has(entry.id)}
-							onToggleSelect={toggleSelect}
+							selectionMode={groupPicking || selectionMode}
+							selected={groupPicking
+								? groupSelectedIds.has(entry.id) || existingGroupIds.has(entry.id)
+								: selectedIds.has(entry.id)}
+							onToggleSelect={groupPicking ? handleGroupToggle : toggleSelect}
 							onSelect={handleSelectEntry}
 							onEdit={handleEditEntry}
 							onDuplicate={handleDuplicate}
@@ -1248,9 +1284,11 @@
 					{#each paginatedEntries as entry (entry.id)}
 						<LibraryListRow
 							{entry}
-							{selectionMode}
-							selected={selectedIds.has(entry.id)}
-							onToggleSelect={toggleSelect}
+							selectionMode={groupPicking || selectionMode}
+							selected={groupPicking
+								? groupSelectedIds.has(entry.id) || existingGroupIds.has(entry.id)
+								: selectedIds.has(entry.id)}
+							onToggleSelect={groupPicking ? handleGroupToggle : toggleSelect}
 							onSelect={handleSelectEntry}
 							onEdit={handleEditEntry}
 							onDuplicate={handleDuplicate}

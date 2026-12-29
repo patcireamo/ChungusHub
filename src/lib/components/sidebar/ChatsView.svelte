@@ -26,6 +26,7 @@
 	 *    bar, which IS tabbable, so nothing is reachable by mouse alone.
 	 */
 	import Icon from '$lib/components/ui/Icon.svelte';
+	import Spinner from '$lib/components/ui/Spinner.svelte';
 	import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
 	import { holdMsForBlast } from '$lib/components/ui/HoldToConfirmButton.svelte';
 	import ChatAvatars from './ChatAvatars.svelte';
@@ -36,7 +37,6 @@
 	import { duplicateAsksAboutMemory } from '$lib/types/chat';
 	import type { Chat, ChatListStats, ChatMemoryFootprint } from '$lib/types/chat';
 	import { db } from '$lib/services/database';
-	import { expandSelfRefs } from '$lib/macros';
 	import { buildSearchRegex } from '$lib/utils/chat-search';
 	import { dayBucket } from '$lib/utils/date';
 	import { chatStore } from '$lib/stores/chat.svelte';
@@ -45,7 +45,9 @@
 	import { viewport } from '$lib/stores/viewport.svelte';
 	import { toastStore } from '$lib/stores/toast.svelte';
 	import { chatCastStore, type ChatCastMember } from '$lib/stores/chatCast.svelte';
-	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
+	import { characterLibraryStore, chatHasCharacter } from '$lib/stores/characterLibrary.svelte';
+	import { isGroupChat, orderedGroupMembers } from '$lib/utils/group-plan';
+	import { buildDisplayMacroContext, expandDisplayMessage } from '$lib/utils/display-self-refs';
 	import { lorebookStore } from '$lib/lorebook/store.svelte';
 
 	type SortKey = 'activity' | 'created' | 'messages' | 'title';
@@ -182,7 +184,12 @@
 
 	// ===== Search =====
 
-	let messageHits = $state<Record<string, { hits: number; snippet: string }>>({});
+	let messageHits = $state<
+		Record<
+			string,
+			{ hits: number; snippet: string; speakerName: string | null; speakerCharacterId: string | null }
+		>
+	>({});
 	let searchingMessages = $state(false);
 
 	// Message search costs a server pass over every active branch, so it waits for a
@@ -227,9 +234,9 @@
 	// ===== Scope, filter, sort =====
 
 	// The unfiltered scope (drives the count under the title): the scoped character's
-	// chats, or every chat there is.
+	// chats (including groups casting them, each group once), or every chat there is.
 	let scopedChats = $derived(
-		scopedCharacterId ? chats.filter((c) => c.characterId === scopedCharacterId) : chats
+		scopedCharacterId ? chats.filter((c) => chatHasCharacter(c, scopedCharacterId)) : chats
 	);
 
 	let twinsInScope = $derived(scopedChats.some((c) => (twinCounts[c.id] ?? 0) > 1));
@@ -247,7 +254,11 @@
 			if (filterMode === 'favorites' && !chat.isFavorite) return false;
 			if (filterMode === 'duplicates' && (twinCounts[chat.id] ?? 0) < 2) return false;
 			if (!query) return true;
-			return matchesTitle(chat.title) || !!messageHits[chat.id];
+			const castNames = chatCastStore
+				.charactersForChat(chat.id)
+				.map((member) => member.name)
+				.join(' ');
+			return matchesTitle(chat.title) || matchesTitle(castNames) || !!messageHits[chat.id];
 		});
 
 		const dir = sortDir === 'asc' ? 1 : -1;
@@ -307,32 +318,54 @@
 
 	let isEmpty = $derived(visibleChats.length === 0);
 	let hoveredChat = $derived(hoveredChatId ? (chats.find((c) => c.id === hoveredChatId) ?? null) : null);
-	let hoveredCharacter = $derived(hoveredChat ? (chatCastStore.charactersForChat(hoveredChat.id)[0] ?? null) : null);
+	let hoveredCast = $derived(hoveredChat ? chatCastStore.charactersForChat(hoveredChat.id) : []);
 	// Preview speakers mirror the main chat: every user line is the chat's persona,
-	// every assistant line is the chat's bound character.
+	// every assistant line is its own recorded speaker (a group member) or bound character.
 	let hoveredPersona = $derived(hoveredChat ? chatCastStore.personaForChat(hoveredChat.id) : null);
 
-	/** The face a row wears. In the global scope that's the bound character; inside one
-	 *  character's list every row would wear the same face, so it shows the persona the
-	 *  story is being written with instead, the one thing that actually differs. */
-	function faceFor(chat: Chat): ChatCastMember | null {
-		return scopedCharacterId
-			? chatCastStore.personaForChat(chat.id)
-			: (chatCastStore.charactersForChat(chat.id)[0] ?? null);
+	/** The faces a row wears. Groups always keep their stacked cast; a single chat in the
+	 *  global scope wears its character, inside one character's list it wears the persona
+	 *  the story is written with (the one thing that differs between those rows). */
+	function membersFor(chat: Chat): ChatCastMember[] {
+		const cast = chatCastStore.charactersForChat(chat.id);
+		if (chat.groupMode) return cast;
+		if (scopedCharacterId) {
+			const persona = chatCastStore.personaForChat(chat.id);
+			return persona ? [persona] : [];
+		}
+		return cast;
 	}
 
 	/** Context for a row that matched on message text, and nothing otherwise: browsing
-	 *  rows carry a time, not a preview line. Self-refs resolve here, not in the row:
-	 *  this is the only side that knows the chat's character and persona names
-	 *  (coupling #6 in architecture/chat-sessions.md). */
+	 *  rows carry a time, not a preview line. Self-refs resolve here, not in the row,
+	 *  with the same group-aware rules as the transcript and prompt. */
 	function hitSnippetFor(chat: Chat): string {
-		const raw = messageHits[chat.id]?.snippet;
+		const hit = messageHits[chat.id];
+		const raw = hit?.snippet;
 		if (!raw) return '';
-		const charName = chatCastStore.charactersForChat(chat.id)[0]?.name?.trim() || 'Story';
+		const cast = chatCastStore.charactersForChat(chat.id);
+		const charName = cast[0]?.name?.trim() || 'Story';
 		// The CHAT's persona, falling back to a neutral "You": the same pair the preview
 		// pane resolves with, so one chat can't read two different names in one panel.
 		const userName = chatCastStore.personaForChat(chat.id)?.name?.trim() || 'You';
-		return expandSelfRefs(raw.replace(/\s+/g, ' ').trim(), charName, userName);
+		const speakerName =
+			hit.speakerName?.trim() ||
+			cast.find((member) => member.libraryEntryId === hit.speakerCharacterId)?.name?.trim() ||
+			null;
+		const message = {
+			role: hit.speakerName || hit.speakerCharacterId ? ('assistant' as const) : ('user' as const),
+			speakerName
+		};
+		const context = buildDisplayMacroContext({
+			chat,
+			personaName: userName,
+			characterName: charName,
+			speakerCharacterId: hit.speakerCharacterId,
+			speakerName
+		});
+		const expanded = expandDisplayMessage(raw.replace(/\s+/g, ' ').trim(), message, context);
+		const speaker = chat.groupMode ? speakerName : null;
+		return speaker ? `${speaker}: ${expanded}` : expanded;
 	}
 
 	// ===== Selection =====
@@ -432,6 +465,12 @@
 			if (messageStore.warnIfBusy()) return;
 			await chatStore.createChat({ characterId: scopedCharacterId });
 			close();
+		} else if (chatStore.activeChat && isGroupChat(chatStore.activeChat)) {
+			// A group's New chat opens the prefilled group picker for a fresh scene.
+			uiStore.startGroupChat(
+				orderedGroupMembers(chatStore.activeChat).map((member) => member.characterId),
+				() => lorebookStore.flush()
+			);
 		} else {
 			uiStore.startNewChat(() => lorebookStore.flush());
 		}
@@ -859,7 +898,7 @@
 						: undefined}
 				/>
 				{#if searchingMessages}
-					<span class="chats-search-spinner" aria-hidden="true"></span>
+					<Spinner size="sm" />
 				{/if}
 				{#if searchQuery}
 					<button
@@ -1085,7 +1124,7 @@
 								<ChatListRow
 									{chat}
 									stats={stats[chat.id] ?? null}
-									member={faceFor(chat)}
+									members={membersFor(chat)}
 									isActive={chat.id === activeChatId}
 									isSelected={keyboardActive && index === selectedIndex}
 									twinCount={twinCounts[chat.id] ?? 0}
@@ -1119,7 +1158,7 @@
 				<ChatPreviewPane
 					chat={hoveredChat}
 					stats={hoveredChat ? (stats[hoveredChat.id] ?? null) : null}
-					character={hoveredCharacter}
+					cast={hoveredCast}
 					persona={hoveredPersona}
 					onOpen={() => hoveredChat && selectChat(hoveredChat.id)}
 					onRename={() => hoveredChat && startRename(hoveredChat.id)}
@@ -1426,22 +1465,6 @@
 	.chats-search-deep.is-on {
 		color: var(--color-accent);
 		background: color-mix(in srgb, var(--color-accent) 15%, transparent);
-	}
-
-	.chats-search-spinner {
-		width: 0.85rem;
-		height: 0.85rem;
-		flex-shrink: 0;
-		border-radius: var(--radius-full);
-		border: 2px solid color-mix(in srgb, var(--color-accent) 30%, transparent);
-		border-top-color: var(--color-accent);
-		animation: chats-spin 700ms linear infinite;
-	}
-
-	@keyframes chats-spin {
-		to {
-			transform: rotate(360deg);
-		}
 	}
 
 	/* ===== Sort ===== */

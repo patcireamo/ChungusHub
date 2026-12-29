@@ -27,8 +27,9 @@
 	import { messageStore } from '$lib/stores/messages.svelte';
 	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
 	import { openChatSetup } from '$lib/stores/openChatSetup.svelte';
-	import { expandSelfRefs } from '$lib/macros';
 	import { branchColorHex } from '$lib/utils/branch-labels';
+	import { buildDisplayMacroContext, expandDisplayMessage } from '$lib/utils/display-self-refs';
+	import { groupMemberById, isGroupChat } from '$lib/utils/group-plan';
 	import {
 		buildSearchRegex,
 		findBranchHits,
@@ -70,11 +71,25 @@
 	// ===== Off-path branches =====
 	// Same live expansion Message.svelte does, so a greeting's raw {{char}}/{{user}} is
 	// searchable by the name actually on screen (architecture/chat-sessions.md coupling 6).
-	let selfRefChar = $derived(
-		characterLibraryStore.entries.find((e) => e.id === chatStore.activeChat?.characterId)?.identity
-			.name || 'Character'
+	// In a group each row uses its own speaker label / the group title (display-self-refs).
+	const activeChat = $derived(chatStore.activeChat);
+	const displayChar = $derived(
+		characterLibraryStore.entries.find(
+			(e) => e.id === activeChat?.characterId && e.type === 'character'
+		)?.identity.name || 'Character'
 	);
 	let selfRefUser = $derived(openChatSetup.persona?.identity.name || 'You');
+
+	function expandedStoredText(message: Message): string {
+		const context = buildDisplayMacroContext({
+			chat: activeChat,
+			personaName: selfRefUser,
+			characterName: displayChar,
+			speakerCharacterId: message.speakerCharacterId,
+			speakerName: message.speakerName
+		});
+		return expandDisplayMessage(message.content, message, context);
+	}
 
 	let branchHits = $derived.by(() => {
 		const regex = buildSearchRegex(chatSearch.query, {
@@ -89,10 +104,23 @@
 			.map((m) => ({
 				id: m.id,
 				role: m.role,
-				text: expandSelfRefs(m.content, selfRefChar, selfRefUser)
+				text: expandedStoredText(m)
 			}));
 		return findBranchHits(offPath, regex, MAX_BRANCH_HITS);
 	});
+
+	function speakerForHit(messageId: string): string | null {
+		const row = allMessages.find((m) => m.id === messageId);
+		if (!row) return null;
+		if (row.speakerName?.trim()) return row.speakerName.trim();
+		const cid = row.speakerCharacterId ?? null;
+		if (!cid) return null;
+		const member = groupMemberById(activeChat, cid);
+		const entry = characterLibraryStore.entries.find(
+			(e) => e.id === cid && e.type === 'character'
+		);
+		return member?.label?.trim() || entry?.identity.name?.trim() || null;
+	}
 
 	/** Branch names by message id, so a row's tag is a lookup rather than a scan of the
 	 *  whole chat per render. Rows without one fall back to the speaker. */
@@ -131,8 +159,10 @@
 	$effect(() => {
 		const hidden = windowStart;
 		const path = messages;
-		const char = selfRefChar;
-		const user = selfRefUser;
+		// Read through expandedStoredText so the group speaker context is tracked too.
+		void activeChat;
+		void selfRefUser;
+		void displayChar;
 		const regex = buildSearchRegex(chatSearch.query, {
 			matchCase: chatSearch.matchCase,
 			wholeWord: chatSearch.wholeWord
@@ -146,7 +176,7 @@
 			for (let i = 0; i < hidden; i++) {
 				// Global regex: its cursor has to be rewound per turn.
 				regex.lastIndex = 0;
-				if (regex.test(expandSelfRefs(path[i].content, char, user))) {
+				if (regex.test(expandedStoredText(path[i]))) {
 					pendingGrowth = true;
 					loadThrough(i);
 					return;
@@ -453,6 +483,7 @@
 		<ul class="find-branches">
 			{#each branchHits as hit (hit.messageId)}
 				{@const label = branchLabels.get(hit.messageId)}
+				{@const speaker = isGroupChat(activeChat) ? speakerForHit(hit.messageId) : null}
 				<li>
 					<button type="button" class="find-branch-row" title={hit.snippet} onclick={() => jumpToBranch(hit.messageId)}>
 						{#if label}
@@ -460,7 +491,7 @@
 								{label.name}
 							</span>
 						{:else}
-							<span class="find-branch-role">{hit.role === 'user' ? 'You' : hit.role === 'assistant' ? 'Reply' : hit.role}</span>
+							<span class="find-branch-role">{hit.role === 'user' ? 'You' : hit.role === 'assistant' ? speaker ?? 'Reply' : hit.role}</span>
 						{/if}
 						<span class="find-branch-snippet">{hit.snippet}</span>
 						{#if hit.count > 1}<span class="find-branch-count">{hit.count}</span>{/if}

@@ -226,17 +226,63 @@ function loadChat(chatId: unknown): RawChat {
 }
 
 /**
+ * Resolve which cast member of a group a bound scope targets. One member may be inferred;
+ * zero or several require a choice (never guess and apply one figure's note to the cast).
+ */
+function selectGroupMember(chat: RawChat, rawCharacterId: unknown) {
+	const members = chat.groupMembers ?? [];
+	const requested = str(rawCharacterId).trim();
+	const listed = members.map((member) => `${member.label} (${member.characterId})`).join(', ') || '(none)';
+	if (requested) {
+		const member = members.find((candidate) => candidate.characterId === requested);
+		if (!member) {
+			throw new ToolError(
+				`Character "${requested}" is not a member of group chat "${chat.title}". Members: ${listed}.`
+			);
+		}
+		return member;
+	}
+	if (members.length === 1) return members[0];
+	if (members.length === 0) {
+		throw new ToolError(
+			`Group chat "${chat.title}" has no cast members, so a figure-scoped note would never apply.`
+		);
+	}
+	throw new ToolError(
+		`"${chat.title}" is a group chat with ${members.length} members; pass \`characterId\` to choose which figure the note targets. Members: ${listed}.`
+	);
+}
+
+/**
  * Where a steering note lands and how far it reaches, with every refusal the write makes: a
  * bound scope with nothing to bind to would store a note that could never resolve. Shared with
  * the preview, so the card refuses exactly what the call would and names the reach identically.
  */
-function resolveSteeringScope(chat: RawChat, rawScope: unknown): { scope: string; scopeId: string | null; reach: string } {
+function resolveSteeringScope(
+	chat: RawChat,
+	rawScope: unknown,
+	rawCharacterId?: unknown
+): { scope: string; scopeId: string | null; reach: string } {
 	const scope = str(rawScope).trim() || 'chat';
 	if (!(STEERING_SCOPES as readonly string[]).includes(scope)) {
 		throw new ToolError(`\`scope\` must be one of: ${STEERING_SCOPES.join(', ')}; got "${scope}".`);
 	}
 	if (scope === 'global') return { scope, scopeId: null, reach: 'every chat' };
 	if (scope === 'chat') return { scope, scopeId: chat.id, reach: chat.title };
+	if (chat.groupMode) {
+		const member = selectGroupMember(chat, rawCharacterId);
+		const character = serverDb.getLibraryEntry(member.characterId) as RawLibraryEntry | null;
+		const name = character?.identity.name ?? member.label;
+		if (scope === 'character') {
+			return { scope, scopeId: member.characterId, reach: `every chat with ${name}` };
+		}
+		if (!member.characterVersionId) {
+			throw new ToolError(
+				`Member "${member.label}" of "${chat.title}" isn't pinned to a character version, so a version-scoped note would never apply.`
+			);
+		}
+		return { scope, scopeId: member.characterVersionId, reach: `${name}'s pinned version` };
+	}
 	const character = chat.characterId ? (serverDb.getLibraryEntry(chat.characterId) as RawLibraryEntry | null) : null;
 	const name = character?.identity.name ?? 'this chat\'s character';
 	if (scope === 'character') {
@@ -250,7 +296,7 @@ function resolveSteeringScope(chat: RawChat, rawScope: unknown): { scope: string
 export const addSteering: Capability = {
 	name: 'add_steering',
 	summary:
-		'Add a STEERING NOTE: guidance text injected into the story prompt without ever becoming a chat message. Notes STACK, so ADD one instead of trying to replace what is there. THE tool for "make the next scene darker / bring the storm forward / stop being so flowery" asks: steer the story, don\'t edit it.',
+		'Add a STEERING NOTE: guidance text injected into the story prompt without ever becoming a chat message. Notes STACK, so ADD one instead of trying to replace what is there. THE tool for "make the next scene darker / bring the storm forward / stop being so flowery" asks: steer the story, don\'t edit it. In a group chat a character- or version-scoped note needs an explicit `characterId` when more than one member could be meant.',
 	risk: 'write',
 	params: [
 		{ name: 'chatId', type: 'string', describe: 'The chat to act on, required even for a global note, since the scope is resolved from this chat.', required: true },
@@ -259,9 +305,10 @@ export const addSteering: Capability = {
 			name: 'scope',
 			type: 'string',
 			describe:
-				'How far the note reaches: chat = this story only (the default), character = every chat with this chat\'s character, version = only while the chat stays pinned to its current variant, global = everything.',
+				'How far the note reaches: chat = this story only (the default), character = every chat with the target character, version = only while the target stays pinned to its current variant, global = everything.',
 			enum: STEERING_SCOPES
 		},
+		{ name: 'characterId', type: 'string', describe: 'Group chats: the cast member a character- or version-scoped note targets. Required when the group has more than one member; ignored for global/chat scope.' },
 		{ name: 'mode', type: 'string', describe: 'once (next generation only, then removes itself) or pinned (until switched off, the default).', enum: STEERING_MODES },
 		{ name: 'title', type: 'string', describe: 'Optional short label for the note lists. Falls back to the first line of the text.' },
 		{ name: 'depth', type: 'integer', describe: 'How deep into the prompt it injects (0 = at the end). Omit to inherit the app-wide default.', minimum: 0, maximum: 100 },
@@ -269,7 +316,7 @@ export const addSteering: Capability = {
 	],
 	preview(args) {
 		const chat = loadChat(args.chatId);
-		const { reach } = resolveSteeringScope(chat, args.scope);
+		const { reach } = resolveSteeringScope(chat, args.scope, args.characterId);
 		const text = requireStr(args.text, 'text').trim();
 		const once = str(args.mode).trim() === 'once';
 		return {
@@ -294,7 +341,7 @@ export const addSteering: Capability = {
 		if (!(STEERING_MODES as readonly string[]).includes(mode)) {
 			throw new ToolError(`\`mode\` must be "once" or "pinned"; got "${mode}".`);
 		}
-		const { scope, scopeId, reach } = resolveSteeringScope(chat, args.scope);
+		const { scope, scopeId, reach } = resolveSteeringScope(chat, args.scope, args.characterId);
 
 		const roleArg = str(args.role).trim();
 		if (roleArg && !(STEERING_ROLES as readonly string[]).includes(roleArg)) {

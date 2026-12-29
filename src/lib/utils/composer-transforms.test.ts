@@ -69,6 +69,28 @@ describe('impersonate shape: the swapped seat', () => {
 	});
 });
 
+describe('impersonate shape: group chats stay group-aware and never pick a speaker', () => {
+	const GROUP_STORY = [
+		{ ...msg('assistant', 'Lila eyes {{user}} across the fire.'), speakerCharacterId: 'lila', speakerName: 'Lila' },
+		{ ...msg('user', 'I hold {{char}} gaze without flinching.'), personaId: 'hero' },
+		{ ...msg('assistant', 'Elara smiles at {{user}}.'), speakerCharacterId: 'elara', speakerName: 'Elara (2)' }
+	];
+	const group = { groupNames: ['Lila', 'Elara (2)'], groupTitle: 'Key Hunt' };
+
+	test('history keeps each speaker label and user {{char}} expands to the group title', () => {
+		const out = shape('impersonate', GROUP_STORY, group);
+		expect(out.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'user']);
+		expect(out[0].content).toBe('Lila: Lila eyes Alice across the fire.');
+		expect(out[1].content).toBe('Alice: I hold Key Hunt gaze without flinching.');
+		expect(out[2].content).toBe('Elara (2): Elara smiles at Alice.');
+		expect(out.map((m) => m.content).join('\n')).not.toContain('Reply only as');
+	});
+
+	test('spellcheck carries no history or group speaker instruction either', () => {
+		expect(shape('spellcheck', GROUP_STORY, group)).toEqual([{ role: 'user', content: 'FILLED TEMPLATE' }]);
+	});
+});
+
 describe('impersonate shape: the connection post-processing applies', () => {
 	test("merge folds the character's last line and the template into one user turn", () => {
 		const out = shape('impersonate', STORY, { postProcessing: { mode: 'merge' } });

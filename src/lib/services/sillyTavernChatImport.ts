@@ -29,6 +29,7 @@ import type { Message } from '$lib/types/chat';
 interface STChatMessage {
 	name?: string;
 	is_user?: boolean;
+	is_system?: boolean;
 	send_date?: string;
 	mes?: string;
 	swipes?: string[];
@@ -102,6 +103,61 @@ function spanBetween(started: string | undefined, finished: string | undefined):
 	return to - from;
 }
 
+export interface SillyTavernGroupDetection {
+	isGroup: boolean;
+	speakers: string[];
+	reason: 'header' | 'speakers' | null;
+}
+
+function hasGroupMarker(raw: unknown): boolean {
+	if (!raw || typeof raw !== 'object') return false;
+	const obj = raw as Record<string, unknown>;
+	for (const key of ['group_id', 'groupId', 'group_name', 'groupName']) {
+		const value = obj[key];
+		if (typeof value === 'string' ? value.trim().length > 0 : !!value) return true;
+	}
+	const group = obj.group;
+	if (typeof group === 'string' ? group.trim().length > 0 : !!group) return true;
+	return obj.chat_type === 'group' || obj.type === 'group';
+}
+
+/**
+ * Whether a chat file looks like a SillyTavern GROUP transcript: either its metadata names a
+ * group, or its non-user turns carry more than one distinct speaker name. Single-character
+ * import refuses those instead of silently binding the whole cast to one card.
+ */
+export function detectSillyTavernGroupChat(lines: string[]): SillyTavernGroupDetection {
+	let headerGroup = false;
+	const speakers = new Map<string, string>();
+	for (const line of lines) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!parsed || typeof parsed !== 'object') continue;
+		if ('chat_metadata' in (parsed as object)) {
+			const header = parsed as Record<string, unknown>;
+			if (hasGroupMarker(header) || hasGroupMarker(header.chat_metadata)) headerGroup = true;
+			continue;
+		}
+		const st = parsed as STChatMessage;
+		if (typeof st.mes !== 'string' && !Array.isArray(st.swipes)) continue;
+		if (st.is_user || st.is_system) continue;
+		const name = typeof st.name === 'string' ? st.name.trim() : '';
+		if (!name) continue;
+		const key = name.toLowerCase();
+		if (!speakers.has(key)) speakers.set(key, name);
+	}
+	const names = [...speakers.values()];
+	if (headerGroup) return { isGroup: true, speakers: names, reason: 'header' };
+	if (names.length > 1) return { isGroup: true, speakers: names, reason: 'speakers' };
+	return { isGroup: false, speakers: names, reason: null };
+}
+
 /**
  * The character a chat file names, off its `chat_metadata` header line.
  *
@@ -137,6 +193,13 @@ export function convertSillyTavernChat(
 	ctx: { chatId: string; baseTime?: number },
 	newId: () => string = () => crypto.randomUUID()
 ): ConvertedChat {
+	const group = detectSillyTavernGroupChat(lines);
+	if (group.isGroup) {
+		const names = group.speakers.length ? ` (speakers: ${group.speakers.join(', ')})` : '';
+		throw new Error(
+			`This looks like a SillyTavern group chat transcript${names}. Single-character chat import cannot assign it to one card, so the file was refused.`
+		);
+	}
 	const baseTime = ctx.baseTime ?? Date.now();
 	const messages: Message[] = [];
 

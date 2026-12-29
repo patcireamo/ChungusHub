@@ -5,7 +5,15 @@
  * SQL (and the single source of truth) lives on the server; this is a thin, typed proxy,
  * so nothing above it knows where the data comes from.
  */
-import type { Chat, ChatListStats, ChatMemoryFootprint, Message, MessagesDelta, BranchLabel } from '$lib/types/chat';
+import type {
+	Chat,
+	ChatGroupMode,
+	ChatListStats,
+	ChatMemoryFootprint,
+	Message,
+	MessagesDelta,
+	BranchLabel
+} from '$lib/types/chat';
 import type { CharacterVersion, LibraryEntry } from '$lib/types/library';
 import type { Lorebook } from '$lib/lorebook/types';
 import type { SteeringNote } from '$lib/types/steering';
@@ -30,6 +38,24 @@ class DatabaseService {
 	getAllChats(): Promise<Chat[]> { return this.call('getAllChats'); }
 	getChat(id: string): Promise<Chat | null> { return this.call('getChat', id); }
 	insertChat(chat: Chat): Promise<void> { return this.call('insertChat', chat); }
+	/** Create a group chat and its ordered cast in one transaction. `characterIds` order is
+	 *  the initial member order; labels and version seeds are derived server-side. */
+	insertGroupChat(chat: Chat, characterIds: string[]): Promise<void> {
+		return this.call('insertGroupChat', chat, characterIds);
+	}
+	/** Replace a group's mode and ordered cast, guarded by the revision the client read. */
+	updateChatGroup(
+		chatId: string,
+		expectedRev: number,
+		mode: ChatGroupMode,
+		members: { characterId: string; characterVersionId?: string | null; muted: boolean }[]
+	): Promise<void> {
+		return this.call('updateChatGroup', chatId, expectedRev, mode, members);
+	}
+	/** Append a group message guarded by the expected active leaf and group revision. */
+	appendGroupMessage(message: Message, expectedLeafId: string | null, expectedGroupRev: number): Promise<void> {
+		return this.call('appendGroupMessage', message, expectedLeafId, expectedGroupRev);
+	}
 	/** An imported chat and its whole message forest in one atomic call. `messages` must be
 	 *  parent-first. Never a loop of `insertChat` + `insertMessage`: that is one round trip and
 	 *  one sync hint per turn, and it can leave a pointerless chat behind if it stops halfway. */
@@ -62,8 +88,16 @@ class DatabaseService {
 	/** chatId → a key shared by every chat with a byte-identical message tree. Only
 	 *  chats that actually have a twin appear. */
 	getChatContentGroups(): Promise<Record<string, string>> { return this.call('getChatContentGroups'); }
-	/** Chats whose ACTIVE branch contains every term, with a snippet around the newest hit. */
-	searchChatMessages(query: string): Promise<Record<string, { hits: number; snippet: string }>> {
+	/** Chats whose ACTIVE branch contains every term, with a snippet around the newest hit
+	 *  and the speaker attribution of that hit's message. */
+	searchChatMessages(
+		query: string
+	): Promise<
+		Record<
+			string,
+			{ hits: number; snippet: string; speakerName: string | null; speakerCharacterId: string | null }
+		>
+	> {
 		return this.call('searchChatMessages', query);
 	}
 	/** The whole-library aggregate behind the stats screen: one server-side pass over every

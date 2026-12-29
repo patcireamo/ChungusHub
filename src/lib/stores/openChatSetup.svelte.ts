@@ -14,6 +14,7 @@
 import { chatStore } from '$lib/stores/chat.svelte';
 import { normalizeChatFeatureState } from '$lib/types/chat';
 import { personaEntryFor, presetForClaim } from '$lib/utils/chat-setup';
+import { isGroupChat } from '$lib/utils/group-plan';
 
 class OpenChatSetup {
 	/** The one parse. Both fields below read their claim off this rather than off the blob. */
@@ -24,8 +25,9 @@ class OpenChatSetup {
 	persona = $derived(personaEntryFor(this.claims.persona));
 
 	/** The preset its transcript is read under: effective on both branches, so an unsaved
-	 *  draft is what the display rules come from either way. */
-	preset = $derived(presetForClaim(this.claims.preset));
+	 *  draft is what the display rules come from either way. Group chats with no explicit
+	 *  claim use the group default. */
+	preset = $derived(presetForClaim(this.claims.preset, isGroupChat(chatStore.activeChat)));
 }
 
 export const openChatSetup = new OpenChatSetup();

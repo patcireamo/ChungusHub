@@ -28,6 +28,8 @@
 		 *  transcript of anyone not using lorebooks. The caller decides (Message.svelte). */
 		lorebook?: LorebookTrace | null;
 		onLorebook?: () => void;
+		/** Group chats keep a compact name label even when avatars and meta names are off. */
+		forceName?: boolean;
 	}
 
 	let {
@@ -43,7 +45,8 @@
 		ordinal = null,
 		durationMs = null,
 		lorebook = null,
-		onLorebook
+		onLorebook,
+		forceName = false
 	}: Props = $props();
 
 	const loreCount = $derived(lorebook ? lorebook.records.filter((r) => lorebookWasInjected(r.status)).length : 0);
@@ -86,6 +89,7 @@
 	// rather than a bare strip of padding above the prose.
 	const hasContent = $derived(
 		appearance.showSpeakerName ||
+			forceName ||
 			formattedDate !== null ||
 			generationTitle !== null ||
 			durationLabel !== null ||
@@ -99,8 +103,12 @@
 
 {#if hasContent}
 <div class="message-meta {isUser ? 'message-meta-user' : ''}">
-	{#if appearance.showSpeakerName}
-		<span class="message-role {isUser ? 'message-role-user' : ''}">{name}</span>
+	{#if appearance.showSpeakerName || forceName}
+		<span
+			class="message-role {isUser ? 'message-role-user' : ''}"
+			class:message-role-compact={!appearance.showSpeakerName && forceName}
+			>{name}</span
+		>
 	{/if}
 
 	<!-- Both of these normally live under the portrait; they fall back to this row
@@ -194,6 +202,14 @@
 		color: color-mix(in srgb, var(--color-accent) 82%, var(--color-text-primary) 18%);
 		border-color: color-mix(in srgb, var(--color-accent) 28%, var(--color-border) 72%);
 		background: color-mix(in srgb, var(--color-accent) 14%, transparent);
+	}
+
+	.message-role-compact {
+		height: 1.1rem;
+		padding: 0 0.4rem;
+		font-size: 0.64rem;
+		letter-spacing: 0.01em;
+		opacity: 0.9;
 	}
 
 	.message-date {

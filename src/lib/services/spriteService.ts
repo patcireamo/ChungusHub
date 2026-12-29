@@ -33,19 +33,23 @@ export interface SpriteReadParams {
 	 * wrong line.
 	 */
 	messages: Message[];
+	/** Group chats: the member whose reply is being read; its card and label drive {{char}}. */
+	speakerCharacterId?: string;
 	signal?: AbortSignal;
 }
 
 /** Exported so the exact messages a real run would send stay inspectable, and so the prompt
  *  can never drift from what the engine actually asks. */
 export function buildSpritePrompt(params: SpriteReadParams): LLMMessage[] {
-	const { labels, messages } = params;
+	const { labels, messages, speakerCharacterId } = params;
 
 	const template = featurePromptsStore.promptFor('sprites');
 	// Global engine macros first ({{char}}, {{user}}, the history macros), then this flow's own
 	// value on top, the two-phase idiom the opening scene uses for {{idea}}. {{labels}} is a
 	// call-site key, deliberately NOT a macros.ts entry: it means nothing outside this call.
-	const ctx = buildLiveMacroContext({ chatMessages: messages });
+	// The speaker identifies which member's reply this is in a group, so {{char}} is that
+	// member rather than an empty selector.
+	const ctx = buildLiveMacroContext({ chatMessages: messages, speakerCharacterId });
 	const filled = substitute(template, {
 		...resolveMacroValues(template, ctx),
 		labels: labels.join('\n')

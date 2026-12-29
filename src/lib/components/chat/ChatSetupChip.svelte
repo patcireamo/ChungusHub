@@ -21,13 +21,17 @@
 	 * readout of the story's setup first and a control second, and a control that shows up
 	 * only once something is odd is a control nobody knows exists.
 	 */
+	import { tick, untrack } from 'svelte';
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import InfoTip from '$lib/components/ui/InfoTip.svelte';
 	import OverrideMark from '$lib/components/ui/OverrideMark.svelte';
+	import Toggle from '$lib/components/ui/Toggle.svelte';
 	import { chatStore } from '$lib/stores/chat.svelte';
+	import { messageStore } from '$lib/stores/messages.svelte';
 	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
 	import { connectionStore } from '$lib/stores/connections.svelte';
 	import { toastStore } from '$lib/stores/toast.svelte';
+	import { uiStore } from '$lib/stores/ui.svelte';
 	import { imageService } from '$lib/services/imageService';
 	import { presetService } from '$lib/services/presets.svelte';
 	import { portraitFocusStyle } from '$lib/utils/portrait-focus';
@@ -35,6 +39,16 @@
 	import { lorebookStore } from '$lib/lorebook/store.svelte';
 	import { sortLorebooks } from '$lib/lorebook/types';
 	import { lorebookViewPrefs } from '$lib/stores/lorebookViewPrefs.svelte';
+	import { isGroupChat, orderedGroupMembers } from '$lib/utils/group-plan';
+	import {
+		groupMemberBookIds,
+		groupMemberProblem,
+		groupMemberProblemText,
+		groupNextSpeakerMember,
+		type GroupMemberLookup,
+		type GroupMemberSheetLookup
+	} from '$lib/utils/group-composer';
+	import type { GroupMember } from '$lib/types/chat';
 	import {
 		chatConnectionClaim,
 		chatConnectionId,
@@ -44,7 +58,9 @@
 		chatPersonaEntry,
 		chatPreset,
 		chatPresetClaim,
-		chatPresetId
+		chatPresetDefault,
+		chatPresetId,
+		GROUP_DEFAULT_PRESET_ID
 	} from '$lib/utils/chat-setup';
 
 	/** Past this a portrait+name list is mostly scrolling, so the persona list flips to a
@@ -58,7 +74,7 @@
 	 *  the import plan's group filter. */
 	const SEARCH_FROM = 8;
 
-	type CategoryId = 'persona' | 'preset' | 'connection' | 'version' | 'lorebook';
+	type CategoryId = 'group' | 'persona' | 'preset' | 'connection' | 'version' | 'lorebook';
 
 	interface SetupOption {
 		id: string;
@@ -109,8 +125,9 @@
 		 *  over the same library and a reader meeting two names for it has to work out whether
 		 *  they mean one thing. **Default** where nothing in the list can wear that name, and
 		 *  **Global** for connections and presets, where something can and an option naming one
-		 *  of the rows under it is a trap. `detail` is what that word resolves to right now,
-		 *  which no row from the library can say. */
+		 *  of the rows under it is a trap. A group preset row says **Group default** while it
+		 *  falls back to the bundled group preset. `detail` is what that word resolves to
+		 *  right now, which no row from the library can say. */
 		app: { label: string; detail: string } | null;
 		/** Render past the threshold as a grid of faces rather than as rows. */
 		faces: boolean;
@@ -118,6 +135,66 @@
 	}
 
 	let chat = $derived(chatStore.activeChat);
+	let isGroup = $derived(isGroupChat(chat));
+	let groupMembers = $derived(chat ? orderedGroupMembers(chat) : []);
+	let groupMode = $derived<'rotate' | 'manual'>(chat?.groupMode === 'manual' ? 'manual' : 'rotate');
+	let groupModeLabel = $derived(groupMode === 'manual' ? 'Manual' : 'Rotate');
+
+	const memberLookup: GroupMemberLookup = {
+		hasCharacter: (characterId) =>
+			characterLibraryStore.entries.some(
+				(entry) => entry.id === characterId && entry.type === 'character'
+			),
+		versionsOf: (characterId) => characterLibraryStore.versionsFor(characterId).map((v) => v.id),
+		hasVersion: (characterId, versionId) => {
+			const version = characterLibraryStore.getVersion(versionId);
+			return !!version && version.entryId === characterId;
+		}
+	};
+
+	function findCard(characterId: string) {
+		return (
+			characterLibraryStore.entries.find(
+				(entry) => entry.id === characterId && entry.type === 'character'
+			) ?? null
+		);
+	}
+
+	function cardData(characterId: string) {
+		return findCard(characterId)?.data ?? null;
+	}
+
+	function memberCard(member: GroupMember) {
+		return findCard(member.characterId);
+	}
+
+	const memberSheets: GroupMemberSheetLookup = {
+		...memberLookup,
+		cardData,
+		versionData: (characterId, versionId) => {
+			const version = characterLibraryStore.getVersion(versionId);
+			return version && version.entryId === characterId ? version.data : null;
+		}
+	};
+
+	let groupPlan = $derived(messageStore.groupPlan);
+	let nextGroupSpeaker = $derived(
+		groupNextSpeakerMember({
+			members: groupMembers,
+			plan: groupPlan,
+			roundProgress: messageStore.roundProgress,
+			streamSpeakerId: chatStore.visibleStream?.speakerCharacterId ?? null
+		})
+	);
+
+	function memberVersionLabel(member: GroupMember): string {
+		const versions = characterLibraryStore.versionsFor(member.characterId);
+		if (member.characterVersionId) {
+			const version = versions.find((v) => v.id === member.characterVersionId);
+			return version ? version.name.trim() || 'Unnamed version' : 'Missing version';
+		}
+		return versions.length > 0 ? 'No version pinned' : 'Unversioned';
+	}
 
 	// ===== Persona =====
 
@@ -131,7 +208,7 @@
 	let claimedPreset = $derived(chatPresetClaim(chat));
 	let livePreset = $derived(chatPresetId(chat));
 	let preset = $derived(chatPreset(chat));
-	let appPreset = $derived(presetService.getActiveEffectivePreset());
+	let fallbackPreset = $derived(chatPresetDefault(chat));
 
 	// ===== Connection =====
 
@@ -178,7 +255,14 @@
 			? characterLibraryStore.dataForVersion(entry, chat?.characterVersionId ?? null)
 			: null
 	);
-	let characterBookIds = $derived(new Set(playedCard?.lorebookIds ?? []));
+	/** Only the next speaker's card sheet feeds the prompt, so only its books count as held
+	 *  here; another member's books are not active for this reply. */
+	let nextSpeakerBookIds = $derived(
+		new Set(groupMemberBookIds(isGroup ? nextGroupSpeaker : null, memberSheets))
+	);
+	let characterBookIds = $derived(
+		isGroup ? nextSpeakerBookIds : new Set(playedCard?.lorebookIds ?? [])
+	);
 	let personaBookIds = $derived(new Set(persona?.data.lorebookIds ?? []));
 	/** Everything this story actually plays with, through the one resolver the send runs, so
 	 *  the row states the same set the prompt carries. */
@@ -194,7 +278,7 @@
 	 *  back off again. Undefined where only this chat carries it. */
 	function heldBy(book: { id: string; global?: boolean }): string | undefined {
 		if (book.global) return 'Every chat';
-		if (characterBookIds.has(book.id)) return 'Character';
+		if (characterBookIds.has(book.id)) return isGroup ? 'Group' : 'Character';
 		if (personaBookIds.has(book.id)) return 'Persona';
 		return undefined;
 	}
@@ -215,7 +299,24 @@
 	}
 
 	let categories = $derived.by<SetupCategory[]>(() => {
-		const list: SetupCategory[] = [
+		const list: SetupCategory[] = [];
+		if (isGroup) {
+			list.push({
+				id: 'group',
+				label: 'Group',
+				noun: 'members',
+				value: `${groupModeLabel} · ${groupMembers.length} member${groupMembers.length === 1 ? '' : 's'}`,
+				diverged: false,
+				lost: null,
+				options: [],
+				picked: new Set(),
+				multi: false,
+				app: null,
+				faces: false,
+				pick: () => {}
+			});
+		}
+		list.push(
 			{
 				id: 'persona',
 				// The word the New Chat Defaults row uses for the same choice over the same
@@ -249,12 +350,17 @@
 				diverged: livePreset !== null && livePreset !== presetService.getActivePresetId(),
 				lost:
 					claimedPreset !== null && livePreset === null
-						? "The preset this chat named is gone. It is running the app's."
+						? isGroup && fallbackPreset?.id === GROUP_DEFAULT_PRESET_ID
+							? 'The preset this chat named is gone. It is running the group default.'
+							: "The preset this chat named is gone. It is running the app's."
 						: null,
 				options: presetService.getAllPresets().map((p) => ({ id: p.id, name: p.name })),
 				picked: only(livePreset),
 				multi: false,
-				app: { label: 'Global', detail: appPreset?.name ?? 'No preset' },
+				app: {
+					label: isGroup && fallbackPreset?.id === GROUP_DEFAULT_PRESET_ID ? 'Group default' : 'Global',
+					detail: fallbackPreset?.name ?? 'No preset'
+				},
 				faces: false,
 				pick: pickPreset
 			},
@@ -275,7 +381,7 @@
 				faces: false,
 				pick: pickConnection
 			}
-		];
+		);
 		// Nothing to choose between on an unversioned character, so the row would be a drill
 		// into a list of one. The old version chip hid itself the same way.
 		if (versions.length > 0) {
@@ -349,7 +455,11 @@
 	let drilled = $state<CategoryId | null>(null);
 	let query = $state('');
 	let menuRef = $state<HTMLDivElement | null>(null);
+	let panelEl = $state<HTMLDivElement | null>(null);
+	let chipEl = $state<HTMLButtonElement | null>(null);
+	let versionPickerFor = $state<string | null>(null);
 	let busy = $state(false);
+	let seenChatId: string | null = null;
 
 	let active = $derived(categories.find((c) => c.id === drilled) ?? null);
 	let shown = $derived.by(() => {
@@ -377,16 +487,141 @@
 		open = false;
 		drilled = null;
 		query = '';
+		versionPickerFor = null;
+	}
+
+	function focusPanelStart() {
+		void tick().then(() => {
+			panelEl?.querySelector<HTMLElement>('.setup-back, .setup-mode-btn, button:not(:disabled)')?.focus();
+		});
 	}
 
 	function drill(id: CategoryId) {
 		drilled = id;
 		query = '';
+		versionPickerFor = null;
+		focusPanelStart();
 	}
 
 	function goBack() {
+		const left = drilled;
 		drilled = null;
 		query = '';
+		versionPickerFor = null;
+		void tick().then(() => {
+			const row = left
+				? panelEl?.querySelector<HTMLElement>(`[data-setup-category="${left}"]`)
+				: null;
+			(row ?? panelEl?.querySelector<HTMLElement>('.setup-summary'))?.focus();
+		});
+	}
+
+	/** Open this panel straight on the group section (the composer's Manage group door). */
+	export function openGroupPanel(): void {
+		if (!chat || !isGroup) return;
+		open = true;
+		drilled = 'group';
+		query = '';
+		versionPickerFor = null;
+		focusPanelStart();
+	}
+
+	$effect(() => {
+		const id = chat?.id ?? null;
+		if (id === seenChatId) return;
+		seenChatId = id;
+		close();
+	});
+
+	$effect(() => {
+		if (!open) return;
+		untrack(() => uiStore.holdComposerPopover());
+		return () => untrack(() => uiStore.releaseComposerPopover());
+	});
+
+	async function applyGroup(
+		mode: 'rotate' | 'manual',
+		members: Pick<GroupMember, 'characterId' | 'characterVersionId' | 'muted'>[],
+		failure: string
+	) {
+		if (!chat || busy) return;
+		const target = chat;
+		busy = true;
+		try {
+			await chatStore.updateGroup(
+				target.id,
+				target.groupRev ?? 0,
+				mode,
+				members.map((member) => ({
+					characterId: member.characterId,
+					characterVersionId: member.characterVersionId,
+					muted: member.muted
+				}))
+			);
+		} catch (error) {
+			toastStore.failed(failure, error);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function setGroupMode(mode: 'rotate' | 'manual') {
+		if (mode === groupMode) return;
+		await applyGroup(mode, groupMembers, 'change the reply mode');
+	}
+
+	async function setMemberMuted(member: GroupMember, muted: boolean) {
+		if (member.muted === muted) return;
+		await applyGroup(
+			groupMode,
+			groupMembers.map((candidate) =>
+				candidate.characterId === member.characterId ? { ...candidate, muted } : candidate
+			),
+			'change who is muted'
+		);
+	}
+
+	async function moveMember(member: GroupMember, delta: -1 | 1) {
+		const index = groupMembers.findIndex((candidate) => candidate.characterId === member.characterId);
+		const targetIndex = index + delta;
+		if (index < 0 || targetIndex < 0 || targetIndex >= groupMembers.length) return;
+		const next = [...groupMembers];
+		[next[index], next[targetIndex]] = [next[targetIndex], next[index]];
+		await applyGroup(groupMode, next, 'reorder the group');
+	}
+
+	async function removeMember(member: GroupMember) {
+		if (versionPickerFor === member.characterId) versionPickerFor = null;
+		await applyGroup(
+			groupMode,
+			groupMembers.filter((candidate) => candidate.characterId !== member.characterId),
+			'remove that member'
+		);
+	}
+
+	async function pickMemberVersion(member: GroupMember, versionId: string) {
+		versionPickerFor = null;
+		if (member.characterVersionId === versionId) return;
+		await applyGroup(
+			groupMode,
+			groupMembers.map((candidate) =>
+				candidate.characterId === member.characterId
+					? { ...candidate, characterVersionId: versionId }
+					: candidate
+			),
+			'change that member version'
+		);
+	}
+
+	function toggleMemberVersionPicker(characterId: string) {
+		versionPickerFor = versionPickerFor === characterId ? null : characterId;
+	}
+
+	function addGroupCharacters() {
+		if (!chat) return;
+		const id = chat.id;
+		close();
+		uiStore.addGroupCharacter(id, () => lorebookStore.flush());
 	}
 
 	$effect(() => {
@@ -407,8 +642,14 @@
 		const onKey = (event: KeyboardEvent) => {
 			if (event.key !== 'Escape' || event.defaultPrevented) return;
 			event.preventDefault();
-			if (drilled) goBack();
-			else close();
+			if (versionPickerFor) {
+				versionPickerFor = null;
+			} else if (drilled) {
+				goBack();
+			} else {
+				close();
+				void tick().then(() => chipEl?.focus());
+			}
 		};
 		window.addEventListener('keydown', onKey);
 		return () => window.removeEventListener('keydown', onKey);
@@ -505,12 +746,18 @@
 	<div class="flex min-w-0" bind:this={menuRef}>
 		<button
 			type="button"
+			bind:this={chipEl}
 			class="setup-chip"
 			class:is-open={open}
 			onclick={() => (open ? close() : (open = true))}
 			aria-haspopup="menu"
 			aria-expanded={open}
-			title={`Playing as ${personaName} on ${modelName}`}
+			aria-label={isGroup
+				? `Playing as ${personaName} on ${modelName} · Group (${groupMembers.length})`
+				: `Playing as ${personaName} on ${modelName}`}
+			title={isGroup
+				? `Playing as ${personaName} on ${modelName} · Group (${groupMembers.length})`
+				: `Playing as ${personaName} on ${modelName}`}
 		>
 			<span class="setup-chip-face">
 				{#if personaThumb}
@@ -519,11 +766,20 @@
 					<Icon name="user" class="w-3 h-3" />
 				{/if}
 			</span>
-			<span class="setup-chip-label">{personaName} · {modelName}</span>
+			<span class="setup-chip-label">
+				<span class="setup-chip-identity">{personaName} · {modelName}</span>
+				{#if isGroup}
+					<span class="setup-chip-group"> → Group ({groupMembers.length})</span>
+				{/if}
+			</span>
 		</button>
 
 		{#if open}
-			<div role="menu" class="setup-panel absolute bottom-full right-0 mb-2 z-20 surface-float rounded-lg shadow-md">
+			<div
+				bind:this={panelEl}
+				role="menu"
+				class="setup-panel absolute bottom-full right-0 mb-2 z-20 surface-float rounded-lg shadow-md"
+			>
 				<!-- One header for both levels: the panel's title, or the category drilled into
 				     and the way back out. -->
 				<div class="setup-head" class:is-root={!active}>
@@ -548,6 +804,7 @@
 							type="button"
 							role="menuitem"
 							class="setup-summary"
+							data-setup-category={category.id}
 							disabled={busy}
 							onclick={() => drill(category.id)}
 						>
@@ -569,6 +826,199 @@
 					{#if active.lost}
 						<p class="setup-note is-lost">{active.lost}</p>
 					{/if}
+
+					{#if active.id === 'group'}
+						<div class="setup-group-panel">
+							<p class="setup-group">Reply mode</p>
+							<div
+								class="setup-modes"
+								role="radiogroup"
+								aria-label="Reply mode"
+							>
+								<button
+									type="button"
+									role="radio"
+									aria-checked={groupMode === 'rotate'}
+									class="setup-mode-btn"
+									class:is-active={groupMode === 'rotate'}
+									disabled={busy}
+									title="After each answer, the next non-muted member replies"
+									onclick={() => void setGroupMode('rotate')}
+								>
+									<Icon name="refresh" class="w-3.5 h-3.5" />
+									Rotate
+								</button>
+								<button
+									type="button"
+									role="radio"
+									aria-checked={groupMode === 'manual'}
+									class="setup-mode-btn"
+									class:is-active={groupMode === 'manual'}
+									disabled={busy}
+									title="Send only saves your message; use Reply now in the composer to ask a member"
+									onclick={() => void setGroupMode('manual')}
+								>
+									<Icon name="pause" class="w-3.5 h-3.5" />
+									Manual
+								</button>
+							</div>
+							<p class="setup-note">
+								{#if groupMode === 'manual'}
+									Send saves only your contribution. Use Reply now to ask a member.
+								{:else}
+									Each answer comes from the next non-muted member in order.
+								{/if}
+							</p>
+
+							<div class="setup-members-head">
+								<span class="setup-group">Members</span>
+								<span class="setup-members-count">{groupMembers.length}</span>
+							</div>
+							<div class="setup-members">
+								{#each groupMembers as member, index (member.characterId)}
+									{@const card = memberCard(member)}
+									{@const problem = groupMemberProblem(member, memberLookup)}
+									{@const versions = characterLibraryStore.versionsFor(member.characterId)}
+									{@const thumb = imageService.thumbnailUrl(card?.identity.imageUrl)}
+									<div
+										class="setup-member"
+										class:is-muted={member.muted}
+										class:is-problem={!!problem}
+									>
+										<div class="setup-member-top">
+											<span class="setup-member-avatar">
+												{#if thumb}
+													<img
+														src={thumb}
+														alt=""
+														loading="lazy"
+														style={portraitFocusStyle(card?.identity.portraitFocus)}
+													/>
+												{:else}
+													<Icon name="user" class="w-3.5 h-3.5" />
+												{/if}
+											</span>
+											<div class="setup-member-main">
+												<span class="setup-member-name">{member.label}</span>
+												<button
+													type="button"
+													class="setup-member-version"
+													class:is-warning={!!problem}
+													disabled={busy}
+													aria-haspopup="listbox"
+													aria-expanded={versionPickerFor === member.characterId}
+													aria-label={`Version for ${member.label}: ${memberVersionLabel(member)}`}
+													title={`Version for ${member.label}`}
+													onclick={() => toggleMemberVersionPicker(member.characterId)}
+												>
+													<Icon name="branch" class="w-3 h-3 shrink-0" />
+													<span class="setup-member-version-name">{memberVersionLabel(member)}</span>
+													<Icon name="chevronDown" class="w-3 h-3 shrink-0" />
+												</button>
+											</div>
+											<button
+												type="button"
+												class="setup-mini setup-mini--danger"
+												disabled={busy}
+												aria-label={`Remove ${member.label} from the group`}
+												title="Remove from group"
+												onclick={() => void removeMember(member)}
+											>
+												<Icon name="trash" class="w-3.5 h-3.5" />
+											</button>
+										</div>
+
+										{#if versionPickerFor === member.characterId}
+											<div
+												class="setup-version-list"
+												role="listbox"
+												aria-label={`Version for ${member.label}`}
+											>
+												{#each versions as version (version.id)}
+													<button
+														type="button"
+														role="option"
+														aria-selected={member.characterVersionId === version.id}
+														class="setup-version-opt"
+														class:is-selected={member.characterVersionId === version.id}
+														disabled={busy}
+														onclick={() => void pickMemberVersion(member, version.id)}
+													>
+														<span class="setup-version-opt-name">
+															{version.name.trim() || 'Unnamed version'}
+														</span>
+														{#if member.characterVersionId === version.id}
+															<Icon name="check" class="w-3 h-3 shrink-0" />
+														{/if}
+													</button>
+												{/each}
+												{#if versions.length === 0}
+													<p class="setup-note">No versions on this character.</p>
+												{/if}
+											</div>
+										{/if}
+
+										<div class="setup-member-bottom">
+											<Toggle
+												size="sm"
+												checked={member.muted}
+												disabled={busy}
+												label={`Mute ${member.label}`}
+												onchange={(muted) => void setMemberMuted(member, muted)}
+											/>
+											<span class="setup-member-muted">
+												{member.muted ? 'Muted' : 'Active'}
+											</span>
+											{#if problem}
+												<span class="setup-member-issue" title={groupMemberProblemText(problem, member)}>
+													{problem === 'missing-card'
+														? 'Card missing'
+														: problem === 'missing-version'
+															? 'Version missing'
+															: 'Version invalid'}
+												</span>
+											{/if}
+											<span class="setup-member-spacer"></span>
+											<button
+												type="button"
+												class="setup-mini"
+												disabled={busy || index === 0}
+												aria-label={`Move ${member.label} up`}
+												title="Move up"
+												onclick={() => void moveMember(member, -1)}
+											>
+												<Icon name="chevronUp" class="w-3.5 h-3.5" />
+											</button>
+											<button
+												type="button"
+												class="setup-mini"
+												disabled={busy || index === groupMembers.length - 1}
+												aria-label={`Move ${member.label} down`}
+												title="Move down"
+												onclick={() => void moveMember(member, 1)}
+											>
+												<Icon name="chevronDown" class="w-3.5 h-3.5" />
+											</button>
+										</div>
+									</div>
+								{/each}
+								{#if groupMembers.length === 0}
+									<p class="setup-note">
+										This group has no members yet. Add a character to let someone answer.
+									</p>
+								{/if}
+							</div>
+							<button
+								type="button"
+								class="setup-add-member font-ui"
+								disabled={busy}
+								onclick={addGroupCharacters}
+							>
+								<Icon name="plus" class="w-3.5 h-3.5" />
+								Add character
+							</button>
+						</div>
+					{:else}
 
 					{#if searchable}
 						<div class="setup-search">
@@ -685,6 +1135,7 @@
 							{/each}
 						{/if}
 					</div>
+					{/if}
 				{/if}
 			</div>
 		{/if}
@@ -766,8 +1217,20 @@
 	.setup-panel {
 		width: 18.5rem;
 		max-width: calc(100vw - 1rem);
+		/* Short viewports (a phone keyboard open) keep the panel clear of the title bar and
+		   above the composer; the whole sheet scrolls instead of hiding its head. */
+		max-height: min(26rem, calc(100dvh - 7rem - env(safe-area-inset-top, 0px)));
+		overflow-y: auto;
+		overscroll-behavior: contain;
 		padding: 0.375rem 0;
 		--brw-h: 1.9rem;
+		/* Local opaque surface: chat text and the composer must not bleed through the panel. */
+		background: var(--color-bg-solid);
+		border-color: var(--color-border);
+		border-radius: var(--radius-lg);
+		box-shadow: var(--shadow-md);
+		backdrop-filter: none;
+		-webkit-backdrop-filter: none;
 	}
 
 	/* ===== The header, both levels ===== */
@@ -1092,5 +1555,375 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		text-align: center;
+	}
+
+	/* ===== Group cast management ===== */
+
+	.setup-chip-label {
+		display: inline-flex;
+		align-items: baseline;
+		min-width: 0;
+	}
+
+	.setup-chip-identity {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.setup-chip-group {
+		flex-shrink: 0;
+		white-space: nowrap;
+		color: var(--color-accent);
+	}
+
+	.setup-group-panel {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		padding: 0 0.5rem 0.15rem;
+	}
+
+	.setup-modes {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0.3rem;
+	}
+
+	.setup-mode-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.35rem;
+		height: 1.8rem;
+		padding: 0 0.45rem;
+		border: 1px solid var(--color-border-subtle);
+		border-radius: var(--radius-md);
+		background: color-mix(in srgb, var(--color-bg-primary) 55%, transparent);
+		color: var(--color-text-secondary);
+		font-family: var(--font-ui);
+		font-size: 0.72rem;
+		font-weight: 600;
+		cursor: pointer;
+		transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+	}
+
+	.setup-mode-btn:hover:not(:disabled) {
+		color: var(--color-text-primary);
+		border-color: var(--color-border);
+	}
+
+	.setup-mode-btn.is-active {
+		color: var(--color-accent);
+		background: color-mix(in srgb, var(--color-accent) 14%, transparent);
+		border-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
+	}
+
+	.setup-mode-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.setup-members-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		margin-top: 0.15rem;
+	}
+
+	.setup-members-head .setup-group {
+		padding: 0;
+	}
+
+	.setup-members-count {
+		font-family: var(--font-ui);
+		font-size: 0.65rem;
+		color: var(--color-text-muted);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.setup-members {
+		display: flex;
+		flex-direction: column;
+		gap: 0.3rem;
+		max-height: min(16rem, 42dvh);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding-right: 0.1rem;
+	}
+
+	.setup-member {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		padding: 0.35rem 0.35rem 0.3rem;
+		border: 1px solid var(--color-border-subtle);
+		border-radius: var(--radius-md);
+		background: color-mix(in srgb, var(--color-bg-primary) 35%, transparent);
+	}
+
+	.setup-member.is-problem {
+		border-color: color-mix(in srgb, var(--color-warning) 40%, transparent);
+	}
+
+	.setup-member.is-muted .setup-member-avatar,
+	.setup-member.is-muted .setup-member-name {
+		opacity: 0.6;
+	}
+
+	.setup-member-top {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.4rem;
+		min-width: 0;
+	}
+
+	.setup-member-avatar {
+		display: grid;
+		place-items: center;
+		width: 1.8rem;
+		height: 1.8rem;
+		flex-shrink: 0;
+		border-radius: 999px;
+		overflow: hidden;
+		background: var(--color-bg-tertiary);
+		color: var(--color-text-muted);
+	}
+
+	.setup-member-avatar img {
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+	}
+
+	.setup-member-main {
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 0.1rem;
+	}
+
+	.setup-member-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-family: var(--font-ui);
+		font-size: 0.74rem;
+		font-weight: 620;
+		color: var(--color-text-primary);
+	}
+
+	.setup-member-version {
+		align-self: flex-start;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.2rem;
+		max-width: 100%;
+		padding: 0.08rem 0.25rem;
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: color-mix(in srgb, var(--color-bg-tertiary) 55%, transparent);
+		color: var(--color-text-muted);
+		font-family: var(--font-ui);
+		font-size: 0.64rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.setup-member-version:hover:not(:disabled) {
+		color: var(--color-text-primary);
+	}
+
+	.setup-member-version.is-warning {
+		color: var(--color-warning);
+	}
+
+	.setup-member-version:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
+	}
+
+	.setup-member-version-name {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.setup-version-list {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		padding: 0.2rem;
+		border-radius: var(--radius-md);
+		border: 1px solid var(--color-border-subtle);
+		background: color-mix(in srgb, var(--color-bg-primary) 45%, transparent);
+	}
+
+	.setup-version-opt {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.4rem;
+		padding: 0.2rem 0.3rem;
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: var(--color-text-secondary);
+		font-family: var(--font-ui);
+		font-size: 0.7rem;
+		text-align: left;
+		cursor: pointer;
+		transition: background-color 120ms ease, color 120ms ease;
+	}
+
+	.setup-version-opt:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--color-bg-tertiary) 70%, transparent);
+		color: var(--color-text-primary);
+	}
+
+	.setup-version-opt.is-selected {
+		color: var(--color-accent);
+	}
+
+	.setup-version-opt:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.setup-version-opt-name {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.setup-member-bottom {
+		display: flex;
+		align-items: center;
+		gap: 0.35rem;
+		min-width: 0;
+	}
+
+	.setup-member-muted {
+		font-family: var(--font-ui);
+		font-size: 0.64rem;
+		color: var(--color-text-muted);
+		white-space: nowrap;
+	}
+
+	.setup-member.is-muted .setup-member-muted {
+		color: var(--color-warning);
+	}
+
+	.setup-member-issue {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-family: var(--font-ui);
+		font-size: 0.62rem;
+		color: var(--color-warning);
+	}
+
+	.setup-member-spacer {
+		flex: 1;
+		min-width: 0;
+	}
+
+	.setup-mini {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 1.55rem;
+		height: 1.55rem;
+		flex-shrink: 0;
+		border: 1px solid var(--color-border-subtle);
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: var(--color-text-muted);
+		cursor: pointer;
+		transition: background-color 120ms ease, color 120ms ease;
+	}
+
+	.setup-mini:hover:not(:disabled) {
+		color: var(--color-text-primary);
+		background: color-mix(in srgb, var(--color-bg-tertiary) 80%, transparent);
+	}
+
+	.setup-mini:disabled {
+		opacity: 0.35;
+		cursor: not-allowed;
+	}
+
+	.setup-mini--danger:hover:not(:disabled) {
+		color: var(--color-error);
+		background: color-mix(in srgb, var(--color-error) 12%, transparent);
+	}
+
+	.setup-add-member {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.35rem;
+		height: 1.9rem;
+		margin-top: 0.15rem;
+		border: 1px dashed color-mix(in srgb, var(--color-accent) 42%, transparent);
+		border-radius: var(--radius-md);
+		background: transparent;
+		color: var(--color-accent);
+		font-size: 0.72rem;
+		font-weight: 620;
+		cursor: pointer;
+		transition: background-color 120ms ease;
+	}
+
+	.setup-add-member:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--color-accent) 11%, transparent);
+	}
+
+	.setup-add-member:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.setup-mode-btn:focus-visible,
+	.setup-member-version:focus-visible,
+	.setup-version-opt:focus-visible,
+	.setup-mini:focus-visible,
+	.setup-add-member:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 1px;
+	}
+
+	@media (pointer: coarse) {
+		.setup-mini {
+			width: 2.1rem;
+			height: 2.1rem;
+		}
+	}
+
+	@media (max-width: 380px) {
+		.setup-panel {
+			width: calc(100vw - 1rem);
+		}
+
+		.setup-group-panel {
+			padding-inline: 0.35rem;
+		}
+
+		/* Keep the composer row inside 320px: the face plus its full aria-label/title
+		   keeps setup reachable while the speaker control and ring stay untouched. */
+		.setup-chip-label {
+			display: none;
+		}
+
+		.setup-chip {
+			gap: 0;
+			padding: 0 0.25rem;
+		}
 	}
 </style>

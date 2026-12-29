@@ -54,10 +54,20 @@ export type RawCharacterVersion = {
 	updatedAt: number;
 }
 
+/** One member of a group chat's ordered cast (mapGroupMember). */
+export type RawGroupMember = {
+	characterId: string;
+	characterVersionId: string | null;
+	position: number;
+	muted: boolean;
+	label: string;
+};
+
 /** chats row (mapChat): the fields the assistant reads. */
 export type RawChat = {
 	id: string;
 	title: string;
+	/** Single-character chat binding; null on group chats (their cast is groupMembers). */
 	characterId: string | null;
 	/** The character version this chat is pinned to; null until the character is versioned. */
 	characterVersionId?: string | null;
@@ -66,6 +76,10 @@ export type RawChat = {
 	/** Opaque JSON blob (steering reuse history + impersonate state). Degrade-don't-fail
 	 *  contract: a corrupt value resets to defaults, never fails the chat read (mapChat). */
 	featureState?: string | null;
+	/** Group chats: 'rotate' or 'manual'; null/absent for single-character chats. */
+	groupMode?: 'rotate' | 'manual' | null;
+	groupRev?: number;
+	groupMembers?: RawGroupMember[];
 	createdAt: number;
 	updatedAt: number;
 }
@@ -79,6 +93,9 @@ export type RawMessage = {
 	role: 'user' | 'assistant' | 'system';
 	content: string;
 	personaId: string | null;
+	/** Group chats: the cast member that spoke this assistant turn (locked at write time). */
+	speakerCharacterId?: string | null;
+	speakerName?: string | null;
 	createdAt: number;
 	editedAt?: number | null;
 	siblingIndex?: number;

@@ -256,6 +256,73 @@ describe('the cast', () => {
 		// The turn still counts as work: only its attribution is missing.
 		expect(stats.effort.messages).toBe(1);
 	});
+
+	test('a group counts every turn once and credits each reply to its own speaker', () => {
+		wipe();
+		const lila = crypto.randomUUID();
+		const elara = crypto.randomUUID();
+		for (const [id, name] of [
+			[lila, 'Lila'],
+			[elara, 'Elara']
+		]) {
+			serverDb.insertLibraryEntry({
+				id,
+				type: 'character',
+				identity: { name },
+				data: { traits: {} },
+				isFavorite: false,
+				createdAt: clock,
+				updatedAt: clock++
+			});
+		}
+		const chatId = crypto.randomUUID();
+		serverDb.insertGroupChat(
+			{
+				id: chatId,
+				title: 'Lila, Elara',
+				createdAt: clock,
+				updatedAt: clock++,
+				rootMessageId: null,
+				activeLeafId: null,
+				canonLeafId: null,
+				settings: null,
+				characterId: null,
+				characterVersionId: null,
+				isFavorite: false,
+				featureState: null,
+				groupMode: 'rotate'
+			},
+			[lila, elara]
+		);
+		const user = addMessage(chatId, null, 'user', 'one two three four');
+		const lilaReply = addMessage(chatId, user, 'assistant', 'five six seven', {
+			speakerCharacterId: lila
+		});
+		const elaraReply = addMessage(chatId, lilaReply, 'assistant', 'eight nine', {
+			speakerCharacterId: elara
+		});
+		serverDb.updateChat({ id: chatId, rootMessageId: user, activeLeafId: elaraReply });
+
+		const stats = serverDb.getUserStats();
+		// The group's three turns count once each in the global totals.
+		expect(stats.effort.messages).toBe(3);
+		expect(stats.effort.userMessages).toBe(1);
+		expect(stats.effort.assistantMessages).toBe(2);
+		expect(stats.effort.words).toBe(4 + 3 + 2);
+		expect(stats.story.messages).toBe(3);
+		expect(stats.story.words).toBe(4 + 3 + 2);
+		expect(stats.shape.abandoned).toBe(0);
+
+		// The user turn belongs to no cast member; each assistant reply belongs to its speaker.
+		expect(stats.cast).toHaveLength(2);
+		const byId = new Map(stats.cast.map((entry: any) => [entry.characterId, entry]));
+		expect(byId.get(lila)?.chats).toBe(1);
+		expect(byId.get(lila)?.messages).toBe(1);
+		expect(byId.get(lila)?.words).toBe(3);
+		expect(byId.get(elara)?.chats).toBe(1);
+		expect(byId.get(elara)?.messages).toBe(1);
+		expect(byId.get(elara)?.words).toBe(2);
+	});
 });
 
 describe('records and shelves', () => {

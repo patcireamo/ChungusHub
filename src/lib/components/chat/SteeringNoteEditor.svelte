@@ -9,8 +9,10 @@
 	 * keystrokes must not become one write each. The store's `flush()` is what generation
 	 * calls before reading the rows, so nothing here needs a save.
 	 */
+	import { tick } from 'svelte';
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import OverrideMark from '$lib/components/ui/OverrideMark.svelte';
+	import SteeringMemberPicker from '$lib/components/chat/SteeringMemberPicker.svelte';
 	import { autoResize } from '$lib/actions/autoResize';
 	import { chatStore } from '$lib/stores/chat.svelte';
 	import { featurePromptsStore } from '$lib/stores/featurePrompts.svelte';
@@ -18,11 +20,14 @@
 	import {
 		bindingIsForeign,
 		bindingLabel,
+		noteBoundMemberId,
 		scopeChoices,
 		scopeIdFor,
 		versionChoices,
-		versionLabel
+		versionLabel,
+		type SteeringMemberChoice
 	} from '$lib/utils/steering-labels';
+	import { isGroupChat } from '$lib/utils/group-plan';
 	import {
 		clampSteeringDepth,
 		noteLabel,
@@ -43,37 +48,111 @@
 		/** Shown as a back chip when given; omitted where the editor is already beside its list. */
 		onback?: () => void;
 		ondeleted?: () => void;
+		/** Group chats: ordered members the note can bind to, including muted ones. */
+		members?: SteeringMemberChoice[];
 	}
 
-	let { note, rows = 4, maxHeight = 180, onback, ondeleted }: Props = $props();
+	let {
+		note,
+		rows = 4,
+		maxHeight = 180,
+		onback,
+		ondeleted,
+		members = []
+	}: Props = $props();
 
 	let advancedOpen = $state(false);
-	let target = $derived(steeringTargetForChat(chatStore.activeChat));
+	let chat = $derived(chatStore.activeChat);
+	let isGroup = $derived(isGroupChat(chat));
+	/** The member this note itself belongs to (version notes resolve through the version). */
+	let selectedMemberId = $derived(isGroup ? noteBoundMemberId(note) : null);
+	let selectedMember = $derived(
+		selectedMemberId ? (members.find((member) => member.id === selectedMemberId) ?? null) : null
+	);
+	let selectedMemberName = $derived(
+		selectedMemberId
+			? (selectedMember?.label ??
+				bindingLabel({ scope: 'character', scopeId: selectedMemberId }, members))
+			: null
+	);
+	let target = $derived(steeringTargetForChat(chat, selectedMemberId));
 	let choices = $derived(scopeChoices(target));
 	let foreign = $derived(bindingIsForeign(note, target));
 	let defaults = $derived(featurePromptsStore.steeringDefaults);
 
 	let versionListOpen = $state(false);
+	let versionChevronEl = $state<HTMLButtonElement | null>(null);
+	let characterMenuOpen = $state(false);
+	let characterPillEl = $state<HTMLButtonElement | null>(null);
 	let versions = $derived(versionChoices(target));
 	/** The version a scope switch left behind, so coming back to the rung doesn't have to
 	 *  ask again. Only consulted while the note is bound elsewhere: a version-scoped note
 	 *  already carries its own answer. */
 	let strandedVersionId = $state<string | null>(null);
-	let versionPick = $derived(note.scope === 'version' ? note.scopeId : strandedVersionId);
+	/** Never show or use a version that belongs to another member, or one whose member was
+	 *  removed under the open editor. */
+	let versionPick = $derived.by(() => {
+		const candidate = note.scope === 'version' ? note.scopeId : strandedVersionId;
+		if (!candidate) return null;
+		return versions.some((version) => version.id === candidate) ? candidate : null;
+	});
+
+	let seenTargetMemberId: string | null = null;
+	$effect(() => {
+		const member = target.characterId;
+		if (member === seenTargetMemberId) return;
+		seenTargetMemberId = member;
+		strandedVersionId = null;
+		versionListOpen = false;
+	});
 
 	function setScope(scope: SteeringScope) {
 		void steeringStore.update(note.id, { scope, scopeId: scopeIdFor(scope, target) });
 	}
 
+	function closeCharacterMenu(returnFocus: boolean) {
+		if (!characterMenuOpen) return;
+		characterMenuOpen = false;
+		if (returnFocus) void tick().then(() => characterPillEl?.focus());
+	}
+
+	function toggleCharacterMenu() {
+		if (!isGroup || members.length === 0) return;
+		if (characterMenuOpen) {
+			closeCharacterMenu(true);
+			return;
+		}
+		versionListOpen = false;
+		characterMenuOpen = true;
+	}
+
+	function chooseCharacter(id: string) {
+		characterMenuOpen = false;
+		versionListOpen = false;
+		strandedVersionId = null;
+		void steeringStore.update(note.id, { scope: 'character', scopeId: id });
+		void tick().then(() => characterPillEl?.focus());
+	}
+
 	function chooseVersion(versionId: string) {
+		if (!versions.some((version) => version.id === versionId)) return;
 		versionListOpen = false;
 		void steeringStore.update(note.id, { scope: 'version', scopeId: versionId });
+	}
+
+	function handleKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || !versionListOpen) return;
+		event.preventDefault();
+		event.stopPropagation();
+		versionListOpen = false;
+		void tick().then(() => versionChevronEl?.focus());
 	}
 
 	/** Version is the one rung that needs a second answer, so its pill asks for it exactly
 	 *  once: no pick yet means the list opens, a remembered pick binds straight away, and
 	 *  changing your mind is what the chevron is for. */
 	function pickScope(scope: SteeringScope) {
+		characterMenuOpen = false;
 		if (scope !== 'version') {
 			// Hold on to the version we're leaving: this is the pick coming back reuses.
 			if (note.scope === 'version') strandedVersionId = note.scopeId;
@@ -154,7 +233,10 @@
 		<span class="field-label font-ui">Applies to</span>
 		<div class="pills pills-wrap" role="radiogroup" aria-label="Scope">
 			{#each choices as choice (choice.scope)}
-				{@const disabled = !choice.available && note.scope !== choice.scope}
+				{@const disabled =
+					choice.scope === 'character' && isGroup
+						? members.length === 0 && note.scope !== 'character'
+						: !choice.available && note.scope !== choice.scope}
 				{@const hint = choice.available ? choice.hint : `${choice.hint} (nothing here to bind to)`}
 				{#if choice.scope === 'version'}
 					<!-- Split pill: the face picks the rung, the chevron picks WHICH version. -->
@@ -167,22 +249,47 @@
 							{disabled}
 							title={hint}
 							onclick={() => pickScope('version')}
+							onkeydown={handleKeydown}
 						>
 							{versionPick ? `${choice.label} · ${versionLabel(versionPick)}` : choice.label}
 						</button>
 						<button
 							type="button"
+							bind:this={versionChevronEl}
 							class="pill-chev"
 							{disabled}
 							aria-haspopup="listbox"
 							aria-expanded={versionListOpen}
 							aria-label="Choose a version"
 							title="Choose a version"
-							onclick={() => (versionListOpen = !versionListOpen)}
+							onclick={() => {
+								characterMenuOpen = false;
+								versionListOpen = !versionListOpen;
+							}}
+							onkeydown={handleKeydown}
 						>
 							<Icon name="chevronDown" class="w-3 h-3" />
 						</button>
 					</div>
+				{:else if choice.scope === 'character' && isGroup}
+					<button
+						type="button"
+						role="radio"
+						aria-checked={note.scope === 'character'}
+						class="pill"
+						class:pill--active={note.scope === 'character'}
+						bind:this={characterPillEl}
+						{disabled}
+						aria-label={selectedMemberName
+							? `Character: ${selectedMemberName}. Opens character menu`
+							: 'Character: choose a character'}
+						title={selectedMemberName
+							? `Character: ${selectedMemberName}. Any chat with this character`
+							: 'Choose a character for this note'}
+						onclick={toggleCharacterMenu}
+					>
+						{choice.label}
+					</button>
 				{:else}
 					<button
 						type="button"
@@ -212,6 +319,7 @@
 						class="version-opt"
 						class:version-opt--on={version.id === versionPick}
 						onclick={() => chooseVersion(version.id)}
+						onkeydown={handleKeydown}
 					>
 						<span class="version-opt-name">{version.label}</span>
 						<!-- The chat's own pin is the only version that leaves the note active here;
@@ -231,7 +339,7 @@
 	     where. Otherwise "Character" reads as the open chat's character. -->
 	{#if foreign}
 		<p class="foreign-note">
-			Bound to {bindingLabel(note)}. Inert here until the chat matches. Re-pick above to move it.
+			Bound to {bindingLabel(note, members)}. Inert here until the chat matches. Re-pick above to move it.
 		</p>
 	{/if}
 
@@ -319,6 +427,16 @@
 			</div>
 			<p class="adv-note">Inherited values come from Settings → Engines → Steering.</p>
 		</div>
+	{/if}
+
+	{#if characterMenuOpen && isGroup && members.length > 0}
+		<SteeringMemberPicker
+			anchor={characterPillEl}
+			{members}
+			selectedId={selectedMemberId}
+			onselect={chooseCharacter}
+			onclose={closeCharacterMenu}
+		/>
 	{/if}
 </div>
 

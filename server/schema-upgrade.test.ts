@@ -207,3 +207,110 @@ describe('45: connection headers', () => {
 		up.close();
 	});
 });
+
+describe('46: group chats', () => {
+	const GROUPS = MIGRATIONS_FOR_TESTS.find((m) => m.version === 46)!;
+
+	/** A clean v45 database in the shape a 1.1.1 install leaves on disk. */
+	function schemaThrough45(): void {
+		db.close();
+		db = new Database(':memory:');
+		db.exec('PRAGMA foreign_keys = ON');
+		for (const m of [...MIGRATIONS_FOR_TESTS].sort((a, b) => a.version - b.version)) {
+			if (m.version > 45) break;
+			db.exec(m.sql);
+		}
+	}
+
+	test('an existing single chat and its messages come through unchanged', () => {
+		schemaThrough45();
+		entry('aria', 'character', { defaultVersionId: 'aria-v1' });
+		version('aria-v1', 'aria');
+		db.run(
+			`INSERT INTO chats (id, title, created_at, updated_at, root_message_id, active_leaf_id, settings_json,
+			 character_id, canon_leaf_id, character_version_id, feature_state, is_favorite, seeded_greetings, messages_rev)
+			 VALUES ('single', 'Old story', 100, 200, 'm-user', 'm-reply', '{"model":"x"}',
+			 'aria', 'm-user', 'aria-v1', '{"persona":"p1"}', 1, '["Hello"]', 3)`
+		);
+		db.run(
+			`INSERT INTO messages (id, chat_id, parent_id, role, content, persona_id, created_at, sibling_index, rev)
+			 VALUES ('m-user', 'single', NULL, 'user', 'Hi', 'p1', 110, 0, 1)`
+		);
+		db.run(
+			`INSERT INTO messages (id, chat_id, parent_id, role, content, created_at, sibling_index, rev)
+			 VALUES ('m-reply', 'single', 'm-user', 'assistant', 'Hello', 120, 0, 2)`
+		);
+		const chatColumns =
+			'id, title, created_at, updated_at, root_message_id, active_leaf_id, settings_json, character_id, ' +
+			'canon_leaf_id, character_version_id, feature_state, is_favorite, seeded_greetings, messages_rev';
+		const messageColumns = 'id, chat_id, parent_id, role, content, persona_id, created_at, sibling_index, rev';
+		const chatBefore = db.query(`SELECT ${chatColumns} FROM chats WHERE id = 'single'`).get();
+		const messagesBefore = db.query(`SELECT ${messageColumns} FROM messages WHERE chat_id = 'single' ORDER BY id`).all();
+
+		db.exec(GROUPS.sql);
+
+		expect(db.query(`SELECT ${chatColumns} FROM chats WHERE id = 'single'`).get()).toEqual(chatBefore);
+		expect(db.query(`SELECT ${messageColumns} FROM messages WHERE chat_id = 'single' ORDER BY id`).all()).toEqual(messagesBefore);
+		expect(db.query("SELECT group_mode, group_rev FROM chats WHERE id = 'single'").get()).toEqual({
+			group_mode: null,
+			group_rev: 0
+		});
+		expect(
+			db.query("SELECT speaker_character_id, speaker_name FROM messages WHERE chat_id = 'single' ORDER BY id").all()
+		).toEqual([
+			{ speaker_character_id: null, speaker_name: null },
+			{ speaker_character_id: null, speaker_name: null }
+		]);
+
+		const chatInfo = db.query('PRAGMA table_info(chats)').all() as { name: string; notnull: number }[];
+		expect(chatInfo.find((c) => c.name === 'group_mode')?.notnull).toBe(0);
+		expect(chatInfo.find((c) => c.name === 'group_rev')?.notnull).toBe(1);
+		const messageInfo = db.query('PRAGMA table_info(messages)').all() as { name: string; notnull: number }[];
+		expect(messageInfo.find((c) => c.name === 'speaker_character_id')?.notnull).toBe(0);
+		expect(messageInfo.find((c) => c.name === 'speaker_name')?.notnull).toBe(0);
+		expect((db.query('PRAGMA table_info(chat_group_members)').all() as { name: string }[]).map((c) => c.name)).toEqual([
+			'chat_id',
+			'character_id',
+			'character_version_id',
+			'position',
+			'muted',
+			'label'
+		]);
+		// Only the two allowed group modes pass the column's own guard.
+		expect(() => db.run("UPDATE chats SET group_mode = 'other' WHERE id = 'single'")).toThrow();
+	});
+
+	test('members cascade with their chat, stay unique per chat, and outlive a deleted card in history', () => {
+		schemaThrough45();
+		entry('aria', 'character', {});
+		db.exec(GROUPS.sql);
+		db.run(
+			"INSERT INTO chats (id, title, created_at, updated_at, group_mode, group_rev) VALUES ('g1', 'Group', 1, 1, 'rotate', 1)"
+		);
+		db.run(
+			"INSERT INTO chat_group_members (chat_id, character_id, character_version_id, position, muted, label) VALUES ('g1', 'aria', 'aria-v1', 0, 0, 'Aria')"
+		);
+		expect(() =>
+			db.run(
+				"INSERT INTO chat_group_members (chat_id, character_id, character_version_id, position, muted, label) VALUES ('g1', 'aria', NULL, 1, 0, 'Aria')"
+			)
+		).toThrow();
+		expect(() =>
+			db.run(
+				"INSERT INTO chat_group_members (chat_id, character_id, character_version_id, position, muted, label) VALUES ('g1', 'bram', NULL, 0, 0, 'Bram')"
+			)
+		).toThrow();
+
+		db.run(
+			`INSERT INTO messages (id, chat_id, role, content, created_at, sibling_index, speaker_character_id, speaker_name)
+			 VALUES ('m-aria', 'g1', 'assistant', 'I have it.', 2, 0, 'aria', 'Aria')`
+		);
+		db.run("DELETE FROM character_library WHERE id = 'aria'");
+		expect(
+			db.query("SELECT speaker_character_id, speaker_name FROM messages WHERE id = 'm-aria'").get()
+		).toEqual({ speaker_character_id: 'aria', speaker_name: 'Aria' });
+
+		db.run("DELETE FROM chats WHERE id = 'g1'");
+		expect(db.query("SELECT COUNT(*) AS n FROM chat_group_members WHERE chat_id = 'g1'").get()).toEqual({ n: 0 });
+	});
+});

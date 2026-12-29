@@ -17,7 +17,7 @@
 	 * are drawn from.
 	 */
 	import { chatStore } from '$lib/stores/chat.svelte';
-	import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
+	import { characterLibraryStore, chatHasCharacter } from '$lib/stores/characterLibrary.svelte';
 	import { personaStore } from '$lib/stores/persona.svelte';
 	import { presetService } from '$lib/services/presets.svelte';
 	import { llmService } from '$lib/services/llm/provider';
@@ -58,7 +58,7 @@
 	 * resolver a send uses, so this line cannot count a story the prompt plays differently.
 	 */
 	let chats = $derived.by(() => {
-		if (!isPersona) return chatStore.chats.filter((c) => c.characterId === entry.id);
+		if (!isPersona) return chatStore.chats.filter((c) => chatHasCharacter(c, entry.id));
 		// Resolved once rather than once per chat: what a story that named nobody plays as is
 		// the same answer for every one of them, and most stories name nobody. A claim is then
 		// one set lookup, where asking the resolver per chat walks the whole library per chat.

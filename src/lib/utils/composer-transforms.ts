@@ -8,7 +8,13 @@
 
 import type { LLMMessage, PromptPostProcessingMode } from '$lib/types/llm';
 import type { Message } from '$lib/types/chat';
-import { expandSelfRefs } from '$lib/macros';
+import type { CharacterTraits } from '$lib/types/library';
+import {
+	expandSelfRefs,
+	isGroupPromptContext,
+	selfRefCharNameForMessage,
+	type MacroContext
+} from '$lib/macros';
 import { applyPostProcessing } from './prompt-assembly';
 
 export interface TransformShapeInput {
@@ -19,6 +25,10 @@ export interface TransformShapeInput {
 	/** Live names for self-ref expansion, same fallbacks as prompt-assembly.toInjectedMessage. */
 	charName: string;
 	userName: string;
+	/** Group chats only: the cast labels + title, so history keeps who spoke and user turns
+	 *  expand `{{char}}` to the group title. Absent on single-character chats. */
+	groupNames?: string[];
+	groupTitle?: string;
 	/** The engine connection's own reshaping, the same one assembly applies for the story
 	 *  prompt: Impersonate is the one engine sending a multi-turn history, so a connection
 	 *  declared strict or single-user must get the shape it declared. */
@@ -26,7 +36,7 @@ export interface TransformShapeInput {
 }
 
 export function shapeComposerTransform(input: TransformShapeInput): LLMMessage[] {
-	const { kind, filled, chatMessages, charName, userName, postProcessing } = input;
+	const { kind, filled, chatMessages, charName, userName, postProcessing, groupNames, groupTitle } = input;
 	const postProcess = (messages: LLMMessage[]) =>
 		applyPostProcessing(messages, postProcessing.mode, postProcessing.placeholder);
 
@@ -39,15 +49,31 @@ export function shapeComposerTransform(input: TransformShapeInput): LLMMessage[]
 	// Impersonate: history rides with the ROLES SWAPPED so the chat template itself seats
 	// the model as the user; unswapped, the whole context conditions the assistant seat as
 	// {{char}} and small models write the character no matter what an instruction asks.
-	// Self-refs expand like injected story turns (prompt-assembly.toInjectedMessage), and
+	// Self-refs and group speaker prefixes follow prompt-assembly.toInjectedMessage, and
 	// the filled template closes the prompt as the final user turn so the task and draft
-	// sit where generation begins instead of decaying with chat length.
+	// sit where generation begins instead of decaying with chat length. No group speaker
+	// instruction belongs here: the reader is writing their own turn, not a cast reply.
+	const groupContext: MacroContext = {
+		resolvedPersona: { name: userName, traits: {} as CharacterTraits },
+		resolvedCharacters: [],
+		groupNames,
+		groupTitle
+	};
+	const grouped = isGroupPromptContext(groupContext);
 	const history: LLMMessage[] = chatMessages
 		.filter((m) => m.role === 'user' || m.role === 'assistant')
-		.map((m) => ({
-			role: m.role === 'user' ? ('assistant' as const) : ('user' as const),
-			content: expandSelfRefs(m.content, charName, userName)
-		}));
+		.map((m) => {
+			const rowCharName = grouped ? selfRefCharNameForMessage(m, groupContext) : charName;
+			let content = expandSelfRefs(m.content, rowCharName, userName);
+			if (grouped) {
+				const speaker = m.role === 'user' ? userName : rowCharName;
+				content = content ? `${speaker}: ${content}` : `${speaker}:`;
+			}
+			return {
+				role: m.role === 'user' ? ('assistant' as const) : ('user' as const),
+				content
+			};
+		});
 
 	return postProcess([...history, { role: 'user', content: filled }]);
 }

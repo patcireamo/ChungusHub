@@ -54,7 +54,14 @@
 		</div>
 	{/each}
 	{#if overflow > 0}
-		<div class="chat-avatar chat-avatar-more" title="{overflow} more">+{overflow}</div>
+		<div
+			class="chat-avatar chat-avatar-more"
+			title="{overflow} more"
+			role="img"
+			aria-label="{overflow} more cast member{overflow === 1 ? '' : 's'}"
+		>
+			+{overflow}
+		</div>
 	{/if}
 </div>
 

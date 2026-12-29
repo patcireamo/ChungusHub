@@ -17,7 +17,7 @@ import { characterLibraryStore } from '$lib/stores/characterLibrary.svelte';
 import { featurePromptsStore } from '$lib/stores/featurePrompts.svelte';
 import { toastStore } from '$lib/stores/toast.svelte';
 import { readSprite } from '$lib/services/spriteService';
-import { spriteForLabel } from '$lib/utils/sprites';
+import { activeSpriteCharacterId, activeSpritePath } from '$lib/utils/sprites';
 import type { Message } from '$lib/types/chat';
 import type { LibraryEntry } from '$lib/types/library';
 
@@ -37,16 +37,6 @@ class SpriteStore {
 	 */
 	private failed = new SvelteMap<string, string>();
 
-	/** The open chat's character, only while it actually has sprites to choose between. */
-	private character = $derived.by((): LibraryEntry | null => {
-		const characterId = chatStore.activeChat?.characterId;
-		if (!characterId) return null;
-		const entry = characterLibraryStore.entries.find(
-			(e) => e.id === characterId && e.type === 'character'
-		);
-		return entry?.identity.sprites?.length ? entry : null;
-	});
-
 	/** The newest assistant turn on the branch being read, or null. A user turn waiting for its
 	 *  reply leaves the sprite on the turn before it, which is the one still on screen. */
 	private newestReply = $derived.by((): Message | null => {
@@ -55,6 +45,17 @@ class SpriteStore {
 			if (path[i].role === 'assistant') return path[i];
 		}
 		return null;
+	});
+
+	/** The active character, only while it actually has sprites to choose between. In a group
+	 *  it is whoever wrote the newest reply, so the face follows the last character answer. */
+	private character = $derived.by((): LibraryEntry | null => {
+		const characterId = activeSpriteCharacterId(chatStore.activeChat, this.newestReply);
+		if (!characterId) return null;
+		const entry = characterLibraryStore.entries.find(
+			(e) => e.id === characterId && e.type === 'character'
+		);
+		return entry?.identity.sprites?.length ? entry : null;
 	});
 
 	/** Whether the sprite layer has something to draw for the open chat. */
@@ -68,22 +69,21 @@ class SpriteStore {
 	 * the character to their default sprite on every single reply and then swaps it, a blink
 	 * that says nothing happened. The picture holds what it last knew and changes once, when
 	 * there is something new to say. The default is for a chat where nothing has been read at
-	 * all, which is the only moment there is nothing else to show.
+	 * all, which is the only moment there is nothing else to show. In a group only the active
+	 * speaker's own turns count, so labels never resolve against another member's pool.
 	 */
 	spritePath = $derived.by((): string | null => {
 		if (!this.active) return null;
 		const identity = this.character?.identity;
 		if (!identity) return null;
-		const path = chatStore.currentChatState?.activePath ?? [];
-		for (let i = path.length - 1; i >= 0; i--) {
-			const turn = path[i];
-			if (turn.role !== 'assistant' || !turn.spriteLabel) continue;
-			// A reading whose sprite has since been deleted keeps walking rather than falling
-			// to the default: an older known picture is closer to the truth than a reset.
-			const sprite = spriteForLabel(identity.sprites, turn.spriteLabel);
-			if (sprite) return sprite.path;
-		}
-		return identity.defaultSprite ?? null;
+		const chat = chatStore.activeChat;
+		return activeSpritePath({
+			sprites: identity.sprites,
+			defaultSprite: identity.defaultSprite ?? null,
+			path: chatStore.currentChatState?.activePath ?? [],
+			characterId: activeSpriteCharacterId(chat, this.newestReply),
+			groupMode: chat?.groupMode
+		});
 	});
 
 	characterName = $derived(this.character?.identity.name ?? null);
@@ -173,7 +173,8 @@ class SpriteStore {
 		try {
 			const label = await readSprite({
 				labels: (character.identity.sprites ?? []).map((sprite) => sprite.label),
-				messages
+				messages,
+				speakerCharacterId: message.speakerCharacterId ?? undefined
 			});
 			await db.updateMessageSpriteLabel(message.id, label);
 			// Re-read the chat rather than patching the row in place: the message the layer

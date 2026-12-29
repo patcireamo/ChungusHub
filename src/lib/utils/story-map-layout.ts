@@ -34,6 +34,9 @@ export interface StoryMapNode {
 	parentId: string | null;
 	role: 'user' | 'assistant' | 'system';
 	content: string;
+	/** Group chats: the member who spoke this turn (historical label preserved). */
+	speakerCharacterId?: string | null;
+	speakerName?: string | null;
 	/** Row: distance from a root (roots at 0). */
 	depth: number;
 	/** Column in grid space (fractional for internal nodes centered over their children). */
@@ -343,6 +346,8 @@ export function layoutStoryTree(
 			parentId: m.parentId,
 			role: m.role,
 			content: m.content,
+			speakerCharacterId: m.speakerCharacterId ?? null,
+			speakerName: m.speakerName ?? null,
 			depth: l.depth,
 			col: l.x - minX,
 			childCount: kids.length,

@@ -19,15 +19,22 @@
 	import { autoResize } from '$lib/actions/autoResize';
 	import { chatStore } from '$lib/stores/chat.svelte';
 	import { steeringStore } from '$lib/stores/steering.svelte';
-	import { bindingLabel } from '$lib/utils/steering-labels';
-	import { noteLabel, steeringTargetForChat, type SteeringScope } from '$lib/types/steering';
+	import { bindingLabel, steeringGroupMembers } from '$lib/utils/steering-labels';
+	import { isGroupChat } from '$lib/utils/group-plan';
+	import {
+		noteLabel,
+		scopedSteeringNotesForChat,
+		type SteeringScope
+	} from '$lib/types/steering';
 
 	let chat = $derived(chatStore.activeChat);
-	let target = $derived(steeringTargetForChat(chat));
-	// The list shows every note bound here, on or off; `activeCount` is the subset that
-	// actually injects, which is what the header counts.
-	let scoped = $derived(steeringStore.scopedFor(target));
-	let activeCount = $derived(steeringStore.activeFor(target).length);
+	let members = $derived(isGroupChat(chat) ? steeringGroupMembers(chat) : []);
+	// One common list: single chats keep their target; groups show global + this chat +
+	// every member's character notes and bound-version notes, deduped and in ladder order.
+	let scoped = $derived(scopedSteeringNotesForChat(steeringStore.notes, chat));
+	let activeCount = $derived(
+		scoped.filter((note) => note.enabled && note.text.trim()).length
+	);
 	let history = $derived(chat ? chatStore.featureState(chat.id).steeringHistory : []);
 
 	// Which note's editor is open; null = the stack list.
@@ -87,13 +94,14 @@
 	}
 </script>
 
-<div class="steering-popover surface-float">
+<div class="steering-popover">
 	{#if editing}
 		<div class="pop-body panel-scroll">
 			<SteeringNoteEditor
 				note={editing}
 				rows={4}
 				maxHeight={180}
+				{members}
 				onback={() => (editingId = null)}
 				ondeleted={() => (editingId = null)}
 			/>
@@ -126,7 +134,7 @@
 							<button type="button" class="row-main" onclick={() => (editingId = note.id)}>
 								<span class="row-title font-ui">{noteLabel(note)}</span>
 								<span class="row-scope font-ui">
-									{bindingLabel(note)}{#if note.mode === 'once'}<span class="row-once">next reply</span>{/if}
+									{bindingLabel(note, members)}{#if note.mode === 'once'}<span class="row-once">next reply</span>{/if}
 								</span>
 							</button>
 							<!-- Straight delete, no dialog: the editor's own Delete has never asked
@@ -196,6 +204,13 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.55rem;
+		/* Local opaque surface: chat text and the composer must not bleed through. */
+		background: var(--color-bg-solid);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-lg);
+		box-shadow: var(--shadow-md);
+		backdrop-filter: none;
+		-webkit-backdrop-filter: none;
 	}
 
 	/* The lists take whatever the fixed rows leave, and scroll inside it. */
@@ -222,6 +237,10 @@
 	}
 
 	.pop-title {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 		font-size: 0.76rem;
 		font-weight: 640;
 		color: var(--color-text-primary);

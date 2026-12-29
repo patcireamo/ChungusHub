@@ -47,8 +47,12 @@
 	import { hangUnder } from '$lib/actions/hangUnder';
 	import { copyText } from '$lib/utils/clipboard';
 	import { previewContinuation } from '$lib/utils/continuation';
-	import { expandSelfRefs } from '$lib/macros';
 	import { openChatSetup } from '$lib/stores/openChatSetup.svelte';
+	import {
+		buildDisplayMacroContext,
+		expandDisplayMessage
+	} from '$lib/utils/display-self-refs';
+	import { groupMemberById, isGroupChat, replaceRemovalFor } from '$lib/utils/group-plan';
 	import { regexRulesStore } from '$lib/stores/regex-rules.svelte';
 	import { featurePromptsStore } from '$lib/stores/featurePrompts.svelte';
 	import { memoryStore } from '$lib/memory/store.svelte';
@@ -199,6 +203,8 @@
 	// "Replace reply" on a user turn deletes everything below it, a hard rewind. Gate it behind
 	// a confirm that shows how many messages will go.
 	let confirmingReplace = $state(false);
+	/** Manual-mode speaker resolved before the Replace confirmation, so the count is exact. */
+	let confirmingReplaceSpeaker = $state<string | null>(null);
 	let deleteMenuElement = $state<HTMLDivElement | undefined>(undefined);
 	let regenerateMenuElement = $state<HTMLDivElement | undefined>(undefined);
 	let bodyElement = $state<HTMLDivElement | undefined>(undefined);
@@ -252,17 +258,22 @@
 	);
 	const editLines = $derived(describeMemoryImpact(editImpact, { mode: 'edit', auto: memoryStore.autoExtract }));
 
-	// {{char}}/{{user}} resolve live at display against the active persona + bound character.
-	// Greetings store their macros raw, so changing persona reflows them on screen without
-	// touching the row (matches the generation path in prompt-assembly.toInjectedMessage).
-	const selfRefChar = $derived(
-		characterLibraryStore.entries.find((e) => e.id === chatStore.activeChat?.characterId)?.identity
-			.name || 'Character'
-	);
+	// {{char}}/{{user}} resolve live at display against the active persona, the bound card
+	// and, in groups, this turn's own label or the group title (see display-self-refs.ts).
 	// Both come off the open chat's ONE resolution rather than this turn's own: the claims
 	// belong to the chat, so a per-message copy parsed the same blob and walked the same
 	// library once per turn on screen. Also keeps them out of `bodyHtml`, which recomputes
 	// per streamed token.
+	const activeChat = $derived(chatStore.activeChat);
+	const isGroup = $derived(isGroupChat(activeChat));
+	const singleCharName = $derived(
+		(activeChat?.characterId
+			? characterLibraryStore.entries.find(
+					(e) => e.id === activeChat.characterId && e.type === 'character'
+				)?.identity.name
+			: null
+		)?.trim() || 'Character'
+	);
 	const selfRefUser = $derived(openChatSetup.persona?.identity.name || 'You');
 	const displayPreset = $derived(openChatSetup.preset);
 
@@ -353,19 +364,42 @@
 	}
 
 	async function handleRegenerateAction(action: RegenerateAction) {
-		// Replacing a user reply nukes the whole subtree below, so confirm first with the count.
-		if (deleteGuard.asks && action === 'replace' && isUser && !confirmingReplace && belowBlast.messages > 0) {
+		let speaker = confirmingReplaceSpeaker;
+		// In Manual mode the speaker choice must be fixed before a Replace count is shown,
+		// because only replies from that speaker are replaced.
+		if (action === 'replace' && isGroup && isUser && activeChat && !speaker) {
+			speaker = await messageStore.chooseSpeakerForMessage(message.id);
+			if (!speaker) return;
+			confirmingReplaceSpeaker = speaker;
+		}
+		const removal = replaceRemovalFor(
+			activeChat,
+			allMessages,
+			message,
+			messageStore.groupChoice,
+			speaker
+		);
+		// Replacing a reply that has turns below it removes those turns too: confirm first
+		// with their real count, whichever role the turn being regenerated has.
+		if (deleteGuard.asks && action === 'replace' && !confirmingReplace && removal.following > 0) {
 			confirmingReplace = true;
 			return;
 		}
 		showRegenerateMenu = false;
 		confirmingReplace = false;
-		await messageStore.retryMessageResponse(message.id, action);
+		confirmingReplaceSpeaker = null;
+		await messageStore.retryMessageResponse(
+			message.id,
+			action,
+			undefined,
+			speaker ? { speakerCharacterId: speaker } : undefined
+		);
 	}
 
 	function cancelRegenerate() {
 		showRegenerateMenu = false;
 		confirmingReplace = false;
+		confirmingReplaceSpeaker = null;
 	}
 
 	// The note is asked in the composer, never in this menu: a field in the transcript ends up under
@@ -547,7 +581,22 @@
 			: null;
 	});
 	const assistantSpeaker = $derived.by(() => {
-		const cid = chatStore.activeChat?.characterId;
+		if (isGroup) {
+			const cid = message.speakerCharacterId ?? null;
+			const entry = cid
+				? characterLibraryStore.entries.find((e) => e.id === cid && e.type === 'character')
+				: null;
+			const member = activeChat ? groupMemberById(activeChat, cid) : null;
+			const label =
+				message.speakerName?.trim() || member?.label?.trim() || entry?.identity.name?.trim() || '';
+			if (!entry && !label) return null;
+			return {
+				name: label || 'Assistant',
+				imageUrl: entry?.identity.imageUrl ?? null,
+				portraitFocus: entry?.identity.portraitFocus
+			};
+		}
+		const cid = activeChat?.characterId;
 		if (!cid) return null;
 		const entry = characterLibraryStore.entries.find((e) => e.id === cid);
 		return entry
@@ -575,6 +624,49 @@
 	const speakerFocus = $derived(
 		message.role === 'user' ? userPersona?.portraitFocus : assistantSpeaker?.portraitFocus
 	);
+	const displayContext = $derived(
+		buildDisplayMacroContext({
+			chat: activeChat,
+			personaName: selfRefUser,
+			characterName: singleCharName,
+			speakerCharacterId: message.speakerCharacterId,
+			speakerName: isGroup ? message.speakerName ?? assistantSpeaker?.name ?? null : null
+		})
+	);
+	/** A group answer whose member left the cast: readable, with the way back offered. */
+	const missingSpeaker = $derived.by(() => {
+		if (!isGroup || message.role !== 'assistant' || !message.speakerCharacterId) return null;
+		if (groupMemberById(activeChat, message.speakerCharacterId)) return null;
+		const cid = message.speakerCharacterId;
+		const entry = characterLibraryStore.entries.find(
+			(e) => e.id === cid && e.type === 'character'
+		);
+		return {
+			characterId: cid,
+			label: message.speakerName?.trim() || entry?.identity.name?.trim() || 'This character',
+			canReadd: !!entry
+		};
+	});
+	async function handleReaddSpeaker() {
+		const missing = missingSpeaker;
+		const chat = activeChat;
+		if (!missing || !chat || messageStore.warnIfBusy()) return;
+		if (!missing.canReadd) {
+			toastStore.warning(`Restore ${missing.label} in the Library, then use Manage group.`);
+			return;
+		}
+		try {
+			const restored = await messageStore.readdGroupSpeaker(chat.id, missing.characterId);
+			if (!restored) {
+				toastStore.warning(`Restore ${missing.label} in the Library, then use Manage group.`);
+				return;
+			}
+			toastStore.success(`${missing.label} is back in the group.`);
+		} catch (error) {
+			toastStore.failed('add the speaker back to the group', error);
+		}
+	}
+
 	// Generate belongs to the last user turn and retry to the last reply, nowhere else. Offered
 	// mid-story, "add alternate reply" forked a second reply under a turn that already had one,
 	// and after a splice had left a user turn hanging there, the two became swipe variants of
@@ -622,7 +714,11 @@
 	// not the stored macros. Any new reasoning streams in after the stored block.
 	const displayedContent = $derived(
 		streamTail != null
-			? previewContinuation(message.content, streamTail, expandSelfRefs(message.content, selfRefChar, selfRefUser))
+			? previewContinuation(
+					message.content,
+					streamTail,
+					expandDisplayMessage(message.content, message, displayContext)
+				)
 			: message.content
 	);
 	const liveThinking = $derived(
@@ -640,10 +736,10 @@
 	// so the action below re-runs on exactly these inputs and nothing else.
 	const bodyHtml = $derived(
 		renderMarkdown(
-			expandSelfRefs(
+			expandDisplayMessage(
 				regexRulesStore.forDisplay(displayedContent, message.role, depth, displayPreset),
-				selfRefChar,
-				selfRefUser
+				message,
+				displayContext
 			)
 		)
 	);
@@ -658,6 +754,23 @@
 	// OTHER visibility toggles is a lie, not a layout.
 	const avatarsHidden = $derived(
 		!themeStore.appearance.showAvatars || themeStore.appearance.chatStyle === 'manuscript'
+	);
+	/** Even with avatars and meta names off, a group turn keeps a compact name label so
+	 *  stacked/absent faces cannot make who spoke indistinguishable. */
+	const forceGroupName = $derived(
+		isGroup && avatarsHidden && !themeStore.appearance.showSpeakerName
+	);
+	/** How many stored turns a Replace would actually remove, so the confirmation names
+	 *  the real number. A group user turn only replaces same-speaker replies; a different
+	 *  speaker is an alternative branch and removes nothing. */
+	const replaceRemoval = $derived(
+		replaceRemovalFor(
+			activeChat,
+			allMessages,
+			message,
+			messageStore.groupChoice,
+			confirmingReplaceSpeaker
+		)
 	);
 	// Meta-row visibility knobs (Settings → Layout): a null prop drops the piece, and
 	// MessageMeta hides the info icon entirely once model and tokens are both gone.
@@ -693,7 +806,7 @@
 	onkeydown={handleRowKeydown}
 	onmouseenter={() => (showActions = true)}
 	onmouseleave={() => (showActions = false)}
-	aria-label="{message.role} message{archived ? ' (in memory)' : ''}"
+	aria-label="{speakerName}, {message.role} message{archived ? ' (in memory)' : ''}"
 >
 	<div class="message-inner">
 		<div class="message-main {isUser ? 'message-main-user' : 'message-main-assistant'}">
@@ -747,7 +860,24 @@
 								{archived}
 								lorebook={pendingOpening ? null : loreTrace}
 								onLorebook={() => (loreOpen = true)}
+								forceName={forceGroupName}
 							/>
+							{#if missingSpeaker && !pendingOpening}
+								<div class="message-missing-speaker" role="status">
+									<span>{missingSpeaker.label} is no longer in this group.</span>
+									<button
+										type="button"
+										class="message-missing-readd font-ui"
+										onclick={handleReaddSpeaker}
+										disabled={messageStore.busy}
+										title={missingSpeaker.canReadd
+											? `Add ${missingSpeaker.label} back to the group cast`
+											: 'Restore the character card in the Library first'}
+									>
+										Re-add {missingSpeaker.label}
+									</button>
+								</div>
+							{/if}
 							{#if hasReasoning && !pendingOpening}
 								<div class="message-thinking">
 									<MessageReasoning
@@ -995,17 +1125,17 @@
 											<div class="p-3 border-b border-border-subtle bg-error/10">
 												<p class="text-sm font-ui font-medium text-error">Replace reply?</p>
 												<p class="text-xs text-text-muted mt-1">
-													This deletes {belowBlast.messages} message{belowBlast.messages === 1 ? '' : 's'}{belowBlast.branches > 1 ? ` across ${belowBlast.branches} branches` : ''} below
+													This deletes {replaceRemoval.messages} message{replaceRemoval.messages === 1 ? '' : 's'}{replaceRemoval.branches > 1 ? ` across ${replaceRemoval.branches} branches` : ''}
 													and generates a fresh reply. This can't be undone.
 												</p>
 											</div>
 											<div class="p-1.5 space-y-1.5">
 												<HoldToConfirmButton
-													holdMs={holdMsForBlast(belowBlast.messages)}
+													holdMs={holdMsForBlast(replaceRemoval.messages)}
 													onconfirm={() => handleRegenerateAction('replace')}
 												>
 													<Icon name="warning" class="w-3.5 h-3.5" />
-													Delete {belowBlast.messages} message{belowBlast.messages === 1 ? '' : 's'} & replace
+													Delete {replaceRemoval.messages} message{replaceRemoval.messages === 1 ? '' : 's'} & replace
 												</HoldToConfirmButton>
 												<button
 													class="w-full px-3 py-2 text-left text-sm font-ui font-medium text-text-secondary hover:bg-bg-tertiary rounded-[var(--radius-lg)] transition-all duration-150"
@@ -1853,5 +1983,39 @@
 	   above IS this row's focus ring, drawn where the turn actually is. */
 	.message-row:focus {
 		outline: none;
+	}
+
+	.message-missing-speaker {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.4rem;
+		margin: 0 var(--msg-pad-x, 0.98rem) 0.35rem;
+		padding: 0.32rem 0.55rem;
+		border: 1px solid color-mix(in srgb, var(--color-warning) 35%, transparent);
+		border-radius: var(--radius-md);
+		background: color-mix(in srgb, var(--color-warning) 10%, transparent);
+		color: var(--color-text-secondary);
+		font-size: 0.7rem;
+	}
+
+	.message-missing-readd {
+		padding: 0.18rem 0.45rem;
+		border: 1px solid color-mix(in srgb, var(--color-accent) 45%, transparent);
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: var(--color-accent);
+		font-size: 0.68rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.message-missing-readd:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+	}
+
+	.message-missing-readd:disabled {
+		opacity: 0.5;
+		cursor: default;
 	}
 </style>

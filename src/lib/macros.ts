@@ -168,12 +168,23 @@ export function cappedHistoryTurns(name: string): number | undefined {
 
 /** Plain-text transcript, "Name: content" per turn: the inline-text form of chat history.
  *  `lastN` keeps only the newest N turns; omitted means ALL turns. Backs
- *  {{chatHistoryLastN}} so the format can't drift. */
-function renderTranscript(messages: Message[], user: string, char: string, lastN?: number): string {
+ *  {{chatHistoryLastN}} so the format can't drift. Group turns are attributed to their own
+ *  speaker (and the group title for user turns), matching the injected history. */
+function renderTranscript(
+	messages: Message[],
+	user: string,
+	char: string,
+	lastN: number | undefined,
+	context?: MacroContext
+): string {
 	const turns = messages.filter((m) => m.role === 'user' || m.role === 'assistant');
 	const kept = lastN === undefined ? turns : lastN > 0 ? turns.slice(-lastN) : [];
 	return kept
-		.map((m) => `${m.role === 'user' ? user : char}: ${expandSelfRefs(m.content, char, user)}`)
+		.map((m) => {
+			const charName = context ? selfRefCharNameForMessage(m, context) : char;
+			const speaker = m.role === 'user' ? user : charName;
+			return `${speaker}: ${expandSelfRefs(m.content, charName, user)}`;
+		})
 		.join('\n\n');
 }
 
@@ -307,6 +318,14 @@ export function pruneEmptyTagBlocks(text: string, values: Record<string, string>
 export interface MacroContext {
 	resolvedPersona?: PromptCharacter | null;
 	resolvedCharacters?: PromptCharacter[];
+	/** Group chats: the ordered cast labels. Present only for a group prompt, so single-chat
+	 *  resolution stays byte for byte unchanged. */
+	groupNames?: string[];
+	/** Group chats: the active speaker's group label ("Lila", "Alex (2)"). `{{char}}` in the
+	 *  preset and card fields resolves to this. */
+	speakerName?: string;
+	/** Group chats: the chat title. In group user turns `{{char}}` stands for this. */
+	groupTitle?: string;
 	/** The lorebook block injected at {{lorebook}}, already scanned and rendered by the context
 	 *  builder (`resolveLorebooks`, lorebook/engine.ts). Empty when nothing fired. */
 	lorebook?: string;
@@ -338,6 +357,47 @@ export interface MacroContext {
 	exampleSeparator?: string;
 	/** Budget-trim signal: drop this many oldest example-dialogue blocks. */
 	droppedExampleBlocks?: number;
+}
+
+/** Whether this context carries group prompt fields (a single chat carries none). */
+export function isGroupPromptContext(context: MacroContext): boolean {
+	return (
+		context.groupNames !== undefined ||
+		context.speakerName !== undefined ||
+		context.groupTitle !== undefined
+	);
+}
+
+/** The active character name for preset/card macros: the group speaker label, else the card,
+ *  else the group title for a group scene with no selected speaker (e.g. the user's turn). */
+export function activeCharacterName(context: MacroContext): string {
+	if (context.speakerName) return context.speakerName;
+	if (isGroupPromptContext(context) && context.groupTitle?.trim()) return context.groupTitle.trim();
+	return context.resolvedCharacters?.[0]?.name || context.groupTitle?.trim() || '';
+}
+
+/**
+ * The `{{char}}` name for one history row: the message's own speaker for a group assistant
+ * turn, the group title for a group user turn, and the active character everywhere else.
+ * Shared by history injection, {{chatHistoryLastN}} and {{last*Message}} so they agree.
+ */
+export function selfRefCharNameForMessage(
+	message: Pick<Message, 'role' | 'speakerName'>,
+	context: MacroContext
+): string {
+	const active = activeCharacterName(context) || 'Narrator';
+	if (!isGroupPromptContext(context)) return active;
+	if (message.role === 'user') return context.groupTitle?.trim() || active;
+	return message.speakerName?.trim() || active;
+}
+
+/** Expand `{{char}}`/`{{user}}` for one stored turn using the group-aware names above. */
+export function expandMessageSelfRefs(text: string, message: Message, context: MacroContext): string {
+	return expandSelfRefs(
+		text,
+		selfRefCharNameForMessage(message, context),
+		context.resolvedPersona?.name || 'User'
+	);
 }
 
 /**
@@ -466,8 +526,9 @@ function resolveMacro(name: string, context: MacroContext): string | undefined {
 		return renderTranscript(
 			context.chatMessages ?? [],
 			resolvedPersona?.name || 'User',
-			resolvedCharacters?.[0]?.name || 'Narrator',
-			lastN
+			activeCharacterName(context) || 'Narrator',
+			lastN,
+			context
 		);
 	}
 
@@ -476,8 +537,8 @@ function resolveMacro(name: string, context: MacroContext): string | undefined {
 		case 'user':
 			return resolvedPersona?.name || '';
 		case 'char':
-			// The character the chat is bound to.
-			return resolvedCharacters?.[0]?.name || '';
+			// The active character: the speaker's group label in a group, else the bound card.
+			return activeCharacterName(context);
 		case 'lastMessage':
 			return lastTurnText(context);
 		case 'lastUserMessage':
@@ -486,12 +547,17 @@ function resolveMacro(name: string, context: MacroContext): string | undefined {
 			return lastTurnText(context, 'assistant');
 		case 'persona':
 			return formatPersona(resolvedPersona ?? null);
-		case 'character':
+		case 'character': {
+			const characters =
+				context.speakerName && resolvedCharacters?.length
+					? resolvedCharacters.map((c, i) => (i === 0 ? { ...c, name: context.speakerName! } : c))
+					: resolvedCharacters ?? [];
 			return formatCharacters(
-				resolvedCharacters ?? [],
+				characters,
 				resolvedPersona?.name || 'User',
 				context.exampleSeparator ?? DEFAULT_EXAMPLE_SEPARATOR
 			);
+		}
 		case 'lorebook':
 			// Scanned and rendered ONCE, when the context was built, so every re-resolve inside
 			// one assembly prints the same block and the trace stored on the turn names exactly
@@ -527,12 +593,13 @@ function resolveMacro(name: string, context: MacroContext): string | undefined {
 		const char = resolvedCharacters?.[0];
 		const raw = char?.traits.exampleDialogue;
 		if (!char || !raw) return '';
+		const charName = activeCharacterName(context) || char.name;
 		const personaName = resolvedPersona?.name || 'User';
-		if (name === 'mesExamplesRaw') return expandSelfRefs(raw, char.name, personaName);
+		if (name === 'mesExamplesRaw') return expandSelfRefs(raw, charName, personaName);
 		return formatExampleDialogue(raw, {
 			separator: context.exampleSeparator ?? DEFAULT_EXAMPLE_SEPARATOR,
 			dropOldest: context.droppedExampleBlocks ?? 0,
-			charName: char.name,
+			charName,
 			personaName
 		});
 	}
@@ -546,7 +613,7 @@ function resolveMacro(name: string, context: MacroContext): string | undefined {
 		if (!char) return '';
 		const raw = char.traits[fieldKey];
 		if (!raw) return '';
-		return expandSelfRefs(raw, char.name, resolvedPersona?.name || 'User');
+		return expandSelfRefs(raw, activeCharacterName(context) || char.name, resolvedPersona?.name || 'User');
 	}
 
 	// Everything else is a preset macro: pov, genre, content_rating and anything an author
@@ -571,7 +638,7 @@ function lastTurnText(context: MacroContext, role?: 'user' | 'assistant'): strin
 		if (role && msgs[i].role !== role) continue;
 		return expandSelfRefs(
 			msgs[i].content,
-			context.resolvedCharacters?.[0]?.name || 'Narrator',
+			selfRefCharNameForMessage(msgs[i], context),
 			context.resolvedPersona?.name || 'User'
 		);
 	}

@@ -16,8 +16,15 @@ import type { Episode, MemoryMessage } from '../../../src/lib/memory/types';
 import { natureOf } from '../../../src/lib/lorebook/types';
 import type { AssistantContext } from '../types';
 import type { Capability } from './types';
-import type { RawChat, RawLibraryEntry, RawLorebookBook, RawLorebookEntry, RawMessage } from '../rows';
-import { getEntity } from './entities';
+import type {
+	RawCharacterVersion,
+	RawChat,
+	RawLibraryEntry,
+	RawLorebookBook,
+	RawLorebookEntry,
+	RawMessage
+} from '../rows';
+import { characterVersionFields, getEntity } from './entities';
 import { estimateTextTokens } from './schema';
 import { stampState } from '../freshness';
 import { portraitAttachment } from './images';
@@ -75,17 +82,32 @@ export function claimedIds(chat: RawChat, key: 'lorebooks' | 'mutedLorebooks'): 
 	return Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string') : [];
 }
 
+/** The books one card links, read from its pinned version when it has one. */
+function linkedCardLorebooks(entryId: string, versionId?: string | null): string[] {
+	const entry = serverDb.getLibraryEntry(entryId) as RawLibraryEntry | null;
+	if (!entry) return [];
+	if (versionId) {
+		const version = serverDb.getCharacterVersion(versionId) as RawCharacterVersion | null;
+		if (version && version.entryId === entryId) {
+			const links = version.data?.lorebookIds;
+			return Array.isArray(links) ? links.filter((id): id is string => typeof id === 'string') : [];
+		}
+	}
+	return entry.data?.lorebookIds ?? [];
+}
+
 /**
  * Books active for a chat: every book switched into every chat, then those linked by its
- * character and the persona it plays as, then the ones the chat itself attached, minus the
- * ones it muted.
+ * character(s) (the bound character or every cast member, each its pinned version) and the
+ * persona it plays as, then the ones the chat itself attached, minus the ones it muted.
  *
  * The second spelling of `resolveLorebookLinks` (src/lib/lorebook/types.ts), which this side
  * cannot import, and the ONE the server has: `read_chat_context` and the turn's workspace note
  * both read it. Every layer no card names has to be here: leave the globals out and the
  * assistant reports a scene missing the books that are in ALL of them, leave the chat's own out
  * and it misses the lore this one story was given, leave the mutes out and it describes books
- * this story took back off, and none of those absences shows anywhere else.
+ * this story took back off, and none of those absences shows anywhere else. A group brings
+ * every member's links, not one card's.
  *
  * The globals lead in creation order, as the client resolves them: `getAllLorebooks` answers
  * most-recently-written first, so taking that order would name the scene's books in a sequence
@@ -99,8 +121,10 @@ export function chatLorebooks(chat: RawChat): RawLorebookBook[] {
 	const seen = new Set(out.map((b) => b.id));
 	const ids = new Set<string>();
 	if (chat.characterId) {
-		const c = serverDb.getLibraryEntry(chat.characterId) as RawLibraryEntry | null;
-		for (const id of c?.data?.lorebookIds ?? []) ids.add(id);
+		for (const id of linkedCardLorebooks(chat.characterId, chat.characterVersionId)) ids.add(id);
+	}
+	for (const member of chat.groupMembers ?? []) {
+		for (const id of linkedCardLorebooks(member.characterId, member.characterVersionId)) ids.add(id);
 	}
 	for (const id of chatPersona(chat)?.data?.lorebookIds ?? []) ids.add(id);
 	for (const id of claimedIds(chat, 'lorebooks')) ids.add(id);
@@ -175,8 +199,15 @@ export function describeMessage(id: string): MessageDescriptor | null {
 	let speaker: string;
 	if (raw.role === 'system') speaker = 'System';
 	else if (raw.role === 'assistant') {
-		const character = chat?.characterId ? (serverDb.getLibraryEntry(chat.characterId) as RawLibraryEntry | null) : null;
-		speaker = character?.identity.name || 'Assistant';
+		const locked = raw.speakerName?.trim();
+		if (locked) speaker = locked;
+		else if (raw.speakerCharacterId) {
+			const castMember = serverDb.getLibraryEntry(raw.speakerCharacterId) as RawLibraryEntry | null;
+			speaker = castMember?.identity.name || 'Assistant';
+		} else {
+			const character = chat?.characterId ? (serverDb.getLibraryEntry(chat.characterId) as RawLibraryEntry | null) : null;
+			speaker = character?.identity.name || 'Assistant';
+		}
 	} else {
 		// Attribution is locked at send time, so an unattributed turn is "You" and never the
 		// persona that happens to be active now.
@@ -286,7 +317,7 @@ export const listChats: Capability = {
 
 export const searchChats: Capability = {
 	name: 'search_chats',
-	summary: 'Search the text of messages across ALL chats. Multiple words are ANDed: every term must appear in the message (case-insensitive, any order). Use to recall past roleplay ("find the chat where we fought the dragon"). Returns matches (most recent chats first) with chat id/title and a snippet.',
+	summary: 'Search the text of messages across ALL chats. Multiple words are ANDed: every term must appear in the message (case-insensitive, any order). Use to recall past roleplay ("find the chat where we fought the dragon"). Returns matches (most recent chats first) with chat id/title and a snippet; group assistant matches also name their speaker.',
 	risk: 'read',
 	params: [
 		{ name: 'query', type: 'string', describe: 'One or more words to find inside message content; all must be present.', required: true },
@@ -309,7 +340,15 @@ export const searchChats: Capability = {
 		const wanted = offset + limit;
 		// Most recently active chats first: recall usually targets recent play.
 		const chats = (serverDb.getAllChats() as RawChat[]).slice().sort((a, b) => b.updatedAt - a.updatedAt);
-		const matches: { chatId: string; chatTitle: string; messageId: string; role: string; snippet: string }[] = [];
+		const matches: {
+			chatId: string;
+			chatTitle: string;
+			messageId: string;
+			role: string;
+			speakerCharacterId?: string | null;
+			speakerName?: string | null;
+			snippet: string;
+		}[] = [];
 		for (const chat of chats) {
 			const messages = (serverDb.getMessagesByChat(chat.id) as RawMessage[]).slice().sort((a, b) => b.createdAt - a.createdAt);
 			for (const m of messages) {
@@ -321,7 +360,16 @@ export const searchChats: Capability = {
 				const start = Math.max(0, at - 80);
 				const end = Math.min(m.content.length, at + terms[0].length + 80);
 				const snippet = (start > 0 ? '…' : '') + m.content.slice(start, end).trim() + (end < m.content.length ? '…' : '');
-				matches.push({ chatId: chat.id, chatTitle: chat.title, messageId: m.id, role: m.role, snippet });
+				matches.push({
+					chatId: chat.id,
+					chatTitle: chat.title,
+					messageId: m.id,
+					role: m.role,
+					...(m.role === 'assistant' && (m.speakerName != null || m.speakerCharacterId != null)
+						? { speakerCharacterId: m.speakerCharacterId ?? null, speakerName: m.speakerName ?? null }
+						: {}),
+					snippet
+				});
 				if (matches.length > wanted) break;
 			}
 			if (matches.length > wanted) break;
@@ -367,7 +415,7 @@ const READ_MESSAGES_SPAN_CAP = 100;
 export const readChatMessages: Capability = {
 	name: 'read_chat_messages',
 	summary:
-		"Read a chat's ACTIVE BRANCH in order, with ids and seq numbers, always in full, never shortened. The result reports the `activeLeafId` it walked; a `seq` is a position on that branch. User rows carry the personaId they were sent with (null = unattributed, renders as \"You\"); the result's `personas` map resolves those ids to names. Target with `limit` (the tail), `aroundMessageId` (a window) or `fromSeq`/`toSeq` (an exact range). A read costs context in proportion to what it returns: ask for the window the task needs, not the thread.",
+		"Read a chat's ACTIVE BRANCH in order, with ids and seq numbers, always in full, never shortened. The result reports the `activeLeafId` it walked; a `seq` is a position on that branch. User rows carry the personaId they were sent with (null = unattributed, renders as \"You\"); the result's `personas` map resolves those ids to names. In a group chat each assistant row also carries speakerCharacterId and speakerName (the locked group label of who spoke). Target with `limit` (the tail), `aroundMessageId` (a window) or `fromSeq`/`toSeq` (an exact range). A read costs context in proportion to what it returns: ask for the window the task needs, not the thread.",
 	risk: 'read',
 	params: [
 		{ name: 'chatId', type: 'string', describe: 'The chat to read.', required: true },
@@ -389,11 +437,16 @@ export const readChatMessages: Capability = {
 		const title = chat.title ?? '';
 		// User rows carry their per-message attribution: hiding personaId made the model
 		// re-label history with the currently-active persona (null = unattributed "You").
+		// Group rows carry their locked speaker too, never inferred from the chat row.
+		const group = !!chat.groupMode;
 		const withSeq = path.map((m, i) => ({
 			seq: i + 1,
 			id: m.id,
 			role: m.role,
 			...(m.role === 'user' ? { personaId: m.personaId ?? null } : {}),
+			...(group && m.role === 'assistant'
+				? { speakerCharacterId: m.speakerCharacterId ?? null, speakerName: m.speakerName ?? null }
+				: {}),
 			content: m.content
 		}));
 
@@ -516,7 +569,7 @@ function sceneLorebooks(books: RawLorebookBook[]): { books: Record<string, unkno
 
 export const readChatContext: Capability = {
 	name: 'read_chat_context',
-	summary: "Read a chat's cast: its bound character IN FULL and the personas that actually speak in its thread IN FULL (each user message is stamped with the persona it was sent with; null = unattributed, renders as \"You\"), plus the scene's lorebooks: an INDEX of their entries (ids, keys, content previews) while it stays small, and a book's name and size once it does not. `activePersona` is a name pointer only: who NEW messages in THIS chat will be attributed to (its own persona if it plays as one, else the app's), not necessarily who spoke earlier; read_entity it when needed. Read this before editing roleplay so you write them in character. For an entry's full text, read_lorebook_entries with content:true.",
+	summary: "Read a chat's cast IN FULL: its single bound character, or for a group chat the `group` object with mode and every member (label, version pin, mute, and the character's fields; deleted cards stay listed). It also lists the personas that actually speak in its thread IN FULL (each user message is stamped with the persona it was sent with; null = unattributed, renders as \"You\"), plus the scene's lorebooks: an INDEX of their entries (ids, keys, content previews) while it stays small, and a book's name and size once it does not. `activePersona` is a name pointer only: who NEW messages in THIS chat will be attributed to (its own persona if it plays as one, else the app's), not necessarily who spoke earlier; read_entity it when needed. Read this before editing roleplay so you write them in character. For an entry's full text, read_lorebook_entries with content:true.",
 	risk: 'read',
 	params: [{ name: 'chatId', type: 'string', describe: 'The chat to read.', required: true }],
 	run(args, ctx) {
@@ -526,6 +579,39 @@ export const readChatContext: Capability = {
 		const charDef = getEntity('character');
 		const personaDef = getEntity('persona');
 		const charFlat = chat.characterId ? charDef.read?.(chat.characterId, ctx) : null;
+		const groupMembers = [...(chat.groupMembers ?? [])].sort((a, b) => a.position - b.position);
+		const groupMemberReads: Record<string, unknown>[] = [];
+		const castIds: string[] = [];
+		const missingCast: string[] = [];
+		if (chat.groupMode) {
+			for (const member of groupMembers) {
+				const flat = charDef.read?.(member.characterId, ctx);
+				const meta = {
+					characterId: member.characterId,
+					characterVersionId: member.characterVersionId,
+					position: member.position,
+					muted: member.muted,
+					label: member.label
+				};
+				if (!flat) {
+					missingCast.push(member.label);
+					groupMemberReads.push({ ...meta, deleted: true });
+					continue;
+				}
+				let fields = flat.fields;
+				if (member.characterVersionId) {
+					const version = serverDb.getCharacterVersion(member.characterVersionId) as RawCharacterVersion | null;
+					if (version && version.entryId === member.characterId) {
+						fields = { ...fields, ...characterVersionFields(version.data) };
+					}
+				}
+				castIds.push(flat.id);
+				groupMemberReads.push({ id: flat.id, ...fields, ...meta });
+			}
+		}
+		const group = chat.groupMode
+			? { mode: chat.groupMode, rev: chat.groupRev ?? 0, members: groupMemberReads }
+			: null;
 		// The chat's ACTUAL speakers: the distinct personas stamped on the thread's user
 		// messages, in first-appearance order. The globally-active persona is deliberately
 		// NOT expanded here: presenting it as part of the scene made the model attribute
@@ -545,11 +631,14 @@ export const readChatContext: Capability = {
 		});
 		const activeRaw = chatPersona(chat);
 		const lore = sceneLorebooks(chatLorebooks(chat));
-		// Portraits for who is actually in the scene: the character + the speakers.
-		const attach = portraitAttachment([charFlat?.id, ...usedIds], ctx);
+		// Portraits for who is actually in the scene: the character(s) + the speakers.
+		const attach = portraitAttachment([charFlat?.id, ...castIds, ...usedIds], ctx);
 		const noteParts: string[] = [];
 		if (lore.unindexed.length) {
 			noteParts.push(`Too big to index here: ${lore.unindexed.join(', ')}. Search them with read_lorebook_entries, or map one with read_lorebook_settings.`);
+		}
+		if (missingCast.length) {
+			noteParts.push(`Group members with missing cards: ${missingCast.join(', ')}.`);
 		}
 		if (unattributed) {
 			noteParts.push(
@@ -564,18 +653,20 @@ export const readChatContext: Capability = {
 				activeLeafId: path.length ? path[path.length - 1].id : null,
 				branchMessages: path.length,
 				character: charFlat ? { id: charFlat.id, ...charFlat.fields } : null,
+				...(group ? { group } : {}),
 				personas,
 				...(unattributed ? { unattributedUserMessages: unattributed } : {}),
 				activePersona: activeRaw ? { id: activeRaw.id, name: activeRaw.identity.name } : null,
 				...(noteParts.length ? { note: noteParts.join(' ') } : {}),
 				...(attach.note ? { portraits: attach.note } : {}),
 				lorebooks: lore.books,
-				// Claims for what arrived IN FULL: the chat, its character, the speaking
+				// Claims for what arrived IN FULL: the chat, its character(s), the speaking
 				// personas. The lorebooks are an index with previews, not knowledge: their
 				// claims belong to read_lorebook_entries, which is what hands them over whole.
 				...stampState(
 					['chat', chatId],
 					...(charFlat ? [['character', charFlat.id] as [string, string]] : []),
+					...castIds.map((id): [string, string] => ['character', id]),
 					...personas.filter((p): p is { id: string } & Record<string, unknown> => !('deleted' in p)).map((p): [string, string] => ['persona', p.id])
 				)
 			}),

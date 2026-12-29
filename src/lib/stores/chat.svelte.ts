@@ -27,7 +27,13 @@ import { uiStore } from '$lib/stores/ui.svelte';
 import { memoryStore } from '$lib/memory/store.svelte';
 
 /** A reply being written for a chat by someone other than this page. */
-type ForeignGeneration = { chatId: string; requestId: string; startedAt: number };
+type ForeignGeneration = {
+	chatId: string;
+	requestId: string;
+	startedAt: number;
+	speakerCharacterId: string | null;
+	speakerName: string | null;
+};
 
 /** How often a held `liveElsewhere` re-asks whether it is still true. Matches the cadence the
  *  line it feeds is re-rendered at, so the notice and the fact behind it move together. */
@@ -52,6 +58,9 @@ class ChatStore {
 	/** Claimed by every transcript load, so an answer coming back after a newer load has
 	 *  already published can tell that it describes an older moment. See `overtaken`. */
 	private loadTicket = 0;
+	/** Advances whenever the open chat or its active leaf changes. One-shot group speaker
+	 *  choices bind to it so switching chat or branch expires them for good. */
+	viewRevision = $state(0);
 
 	activeChat = $derived(this.chats.find((c) => c.id === this.activeChatId) ?? null);
 	sortedChats = $derived([...this.chats].sort((a, b) => b.updatedAt - a.updatedAt));
@@ -89,6 +98,27 @@ class ChatStore {
 			?.identity.name?.trim();
 
 		return name ? `${name} - ${datePrefix}` : datePrefix;
+	}
+
+	/** Group title suggestion: first two names, then "+N" for the rest, then the date. */
+	private generateGroupChatTitle(characterIds: string[], when: number = Date.now()): string {
+		const datePrefix = formatDate(when);
+		const names = characterIds.map(
+			(id) =>
+				characterLibraryStore.entries
+					.find((e) => e.id === id && e.type === 'character')
+					?.identity.name?.trim() || 'Unnamed Character'
+		);
+		if (names.length === 0) return datePrefix;
+		const shown = names.slice(0, 2).join(', ');
+		const more = names.length > 2 ? ` +${names.length - 2}` : '';
+		return `${shown}${more} - ${datePrefix}`;
+	}
+
+	/** Keep the chat-cast index in step with a chat row (single face or ordered group cast). */
+	private syncChatCast(chat: Chat): void {
+		if (chat.groupMode) chatCastStore.setCastForChat(chat.id, chat.groupMembers ?? []);
+		else chatCastStore.setForChat(chat.id, chat.characterId);
 	}
 
 	/** Load the global chat list. Boot always lands on the welcome screen with no
@@ -154,6 +184,88 @@ class ChatStore {
 		await this.selectChat(chat.id);
 
 		return chat.id;
+	}
+
+	/** Create a fresh group chat with the picked persona and app defaults, then open it.
+	 *  The scene starts empty: no card greetings are chained and no model is called. */
+	async createGroupChat(options: { characterIds: string[]; personaId?: string | null }): Promise<string> {
+		const characterIds = [
+			...new Set(options.characterIds.filter((id) => typeof id === 'string' && id.length > 0))
+		];
+		if (characterIds.length < 2) {
+			throw new Error('A group chat needs at least two characters.');
+		}
+		const now = Date.now();
+		const personaId = options.personaId ?? null;
+		const chat: Chat = {
+			id: crypto.randomUUID(),
+			title: this.generateGroupChatTitle(characterIds, now),
+			createdAt: now,
+			updatedAt: now,
+			rootMessageId: null,
+			activeLeafId: null,
+			canonLeafId: null,
+			settings: null,
+			characterId: null,
+			characterVersionId: null,
+			isFavorite: false,
+			featureState: personaId
+				? JSON.stringify({
+						...DEFAULT_CHAT_FEATURE_STATE,
+						persona: personaId,
+						connection: null,
+						preset: null
+					})
+				: null,
+			groupMode: 'rotate'
+		};
+
+		await db.insertGroupChat(chat, characterIds);
+		const stored = await db.getChat(chat.id);
+		if (!stored) throw new Error(`createGroupChat: server made ${chat.id} but it can't be read back`);
+		if (!this.chats.some((c) => c.id === stored.id)) this.chats = [stored, ...this.chats];
+		this.syncChatCast(stored);
+		await this.selectChat(stored.id);
+		return stored.id;
+	}
+
+	/** Update a group's mode and ordered cast. On a revision conflict the chat is reloaded
+	 *  so the caller can offer the change again against the current cast and revision. */
+	async updateGroup(
+		chatId: string,
+		expectedRev: number,
+		mode: 'rotate' | 'manual',
+		members: { characterId: string; characterVersionId?: string | null; muted: boolean }[]
+	): Promise<void> {
+		try {
+			await db.updateChatGroup(chatId, expectedRev, mode, members);
+		} catch (error) {
+			await this.reloadChatRow(chatId).catch(() => {});
+			throw error;
+		}
+		await this.reloadChatRow(chatId);
+	}
+
+	private async reloadChatRow(chatId: string): Promise<void> {
+		const chat = await db.getChat(chatId);
+		if (!chat) return;
+		if (this.chats.some((c) => c.id === chat.id)) {
+			this.chats = this.chats.map((c) => (c.id === chat.id ? chat : c));
+		} else {
+			this.chats = [chat, ...this.chats];
+		}
+		this.syncChatCast(chat);
+		const state = this.currentChatState;
+		if (state?.chat.id !== chat.id) return;
+		// The leaf can move on the server between the read and this reload (a sync, another
+		// device, a conflict reload). Adopting the row alone would leave `chat.activeLeafId`
+		// naming one turn while `activePath` still walks the old one, so re-read that chat's
+		// transcript and let loadChatState publish the pair together (and bump viewRevision).
+		if ((state.chat.activeLeafId ?? null) !== (chat.activeLeafId ?? null)) {
+			await this.loadChatState(chatId);
+			return;
+		}
+		this.currentChatState = { ...state, chat };
 	}
 
 	/** Lay down the character's First Message + alternate greetings as root-level sibling
@@ -346,6 +458,15 @@ class ChatStore {
 		if (this.overtaken(ticket, chatId, rev)) return;
 
 		const activePath = chat.activeLeafId ? findActivePath(messages, chat.activeLeafId) : [];
+		const previous = this.currentChatState;
+		if (
+			!previous ||
+			previous.chat.id !== chat.id ||
+			(previous.chat.activeLeafId ?? null) !== (chat.activeLeafId ?? null) ||
+			this.activeChatId !== chat.id
+		) {
+			this.viewRevision += 1;
+		}
 
 		this.currentChatState = {
 			chat,
@@ -441,7 +562,15 @@ class ChatStore {
 			// The chat may have changed under the round trip.
 			if (this.currentChatState?.chat.id !== chatId) return;
 			this.setLiveElsewhere(
-				running ? { chatId, requestId: running.requestId, startedAt: Date.now() - running.runningMs } : null
+				running
+					? {
+							chatId,
+							requestId: running.requestId,
+							startedAt: Date.now() - running.runningMs,
+							speakerCharacterId: running.speakerCharacterId ?? null,
+							speakerName: running.speakerName ?? null
+						}
+					: null
 			);
 		} catch (e) {
 			console.error('[chat] could not ask what is generating:', e);
@@ -756,7 +885,7 @@ class ChatStore {
 		// A sync landing between the copy and this prepend would already have pulled the
 		// new row in; adding it again puts two rows with one id into every keyed list.
 		if (!this.chats.some((c) => c.id === chat.id)) this.chats = [chat, ...this.chats];
-		chatCastStore.setForChat(chat.id, chat.characterId);
+		this.syncChatCast(chat);
 		// The copy's user turns carry the source's persona ids, but the cast index is only
 		// built from a db sweep at load, so seed it here or the new row shows no face until
 		// the next reload.
@@ -780,19 +909,35 @@ class ChatStore {
 	 * already unbound (characterId → null), so mirror that here instead of leaving the
 	 * store pointing at a gone entry until the next reload.
 	 */
-	unbindCharacterFromChats(chatIds: string[]): void {
+	unbindCharacterFromChats(chatIds: string[], removedCharacterIds: string[] = []): void {
 		if (chatIds.length === 0) return;
 		const idSet = new Set(chatIds);
-		this.chats = this.chats.map((c) =>
-			idSet.has(c.id) ? { ...c, characterId: null, characterVersionId: null } : c
-		);
+		const removed = new Set(removedCharacterIds);
+		const patch = (chat: Chat): Chat => {
+			if (!idSet.has(chat.id)) return chat;
+			const next: Chat = { ...chat, characterId: null, characterVersionId: null };
+			if (removed.size && chat.groupMembers?.length) {
+				const members = chat.groupMembers.filter((m) => !removed.has(m.characterId));
+				if (members.length !== chat.groupMembers.length) {
+					next.groupMembers = members;
+					next.groupRev = (chat.groupRev ?? 0) + (chat.groupMembers.length - members.length);
+				}
+			}
+			return next;
+		};
+		this.chats = this.chats.map(patch);
 		if (this.currentChatState && idSet.has(this.currentChatState.chat.id)) {
 			this.currentChatState = {
 				...this.currentChatState,
-				chat: { ...this.currentChatState.chat, characterId: null, characterVersionId: null }
+				chat: patch(this.currentChatState.chat)
 			};
 		}
-		for (const id of chatIds) chatCastStore.setForChat(id, null);
+		for (const id of chatIds) {
+			const patched = this.chats.find((c) => c.id === id) ?? (this.currentChatState?.chat.id === id ? this.currentChatState.chat : null);
+			if (patched) this.syncChatCast(patched);
+			else if (removed.size) chatCastStore.removeCharactersFromChat(id, removedCharacterIds);
+			else chatCastStore.setForChat(id, null);
+		}
 	}
 
 	/** Open the stream for `chatId`. `continuingMessageId` routes it into an existing
@@ -801,13 +946,14 @@ class ChatStore {
 	 *  options rather than positional flags: `startStream(id, null, true)` says nothing. */
 	startStream(
 		chatId: string,
-		opts: { continuingMessageId?: string; openingScene?: boolean } = {}
+		opts: { continuingMessageId?: string; openingScene?: boolean; speakerCharacterId?: string } = {}
 	): void {
 		this.stream = {
 			chatId,
 			content: '',
 			thinking: '',
 			continuingMessageId: opts.continuingMessageId ?? null,
+			speakerCharacterId: opts.speakerCharacterId ?? null,
 			openingScene: opts.openingScene ?? false
 		};
 	}

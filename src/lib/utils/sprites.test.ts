@@ -1,6 +1,8 @@
 import { describe, test, expect } from 'bun:test';
 import {
 	SPRITE_LABEL_SUGGESTIONS,
+	activeSpriteCharacterId,
+	activeSpritePath,
 	findLabelConflict,
 	normalizeSpriteLabel,
 	pickLabel,
@@ -88,6 +90,74 @@ describe('sortSprites', () => {
 		sortSprites(POOL, 'z-a');
 		expect(POOL.map((sprite) => sprite.label)).toEqual(before);
 		expect(resolveDefaultSprite(POOL, undefined)).toBe('images/characters/a.png');
+	});
+});
+
+describe('active sprite selection', () => {
+	test('a single chat uses its bound character; a group follows the newest reply speaker', () => {
+		expect(activeSpriteCharacterId({ characterId: 'lila', groupMode: null }, null)).toBe('lila');
+		expect(
+			activeSpriteCharacterId(
+				{ characterId: null, groupMode: 'rotate' },
+				{ role: 'assistant', speakerCharacterId: 'elara' }
+			)
+		).toBe('elara');
+		expect(activeSpriteCharacterId({ characterId: null, groupMode: 'rotate' }, null)).toBeNull();
+	});
+
+	test('a group resolves labels only against the active speaker turn', () => {
+		const LILA: CharacterSprite[] = [
+			{ path: 'images/characters/l-default.png', label: 'neutral' },
+			{ path: 'images/characters/l-joy.png', label: 'joy' }
+		];
+		const ELARA: CharacterSprite[] = [
+			{ path: 'images/characters/e-default.png', label: 'neutral' },
+			{ path: 'images/characters/e-joy.png', label: 'joy' }
+		];
+		const path = [
+			{ role: 'assistant' as const, speakerCharacterId: 'lila', spriteLabel: 'joy' },
+			{ role: 'assistant' as const, speakerCharacterId: 'elara', spriteLabel: null }
+		];
+		// Elara's unread reply holds her default; Lila's 'joy' must not resolve against Elara.
+		expect(
+			activeSpritePath({
+				sprites: ELARA,
+				defaultSprite: ELARA[0].path,
+				path,
+				characterId: 'elara',
+				groupMode: 'rotate'
+			})
+		).toBe('images/characters/e-default.png');
+		// Once Elara's own reply is read it shows hers, and Lila still gets hers.
+		const read = [...path.slice(0, 1), { ...path[1], spriteLabel: 'joy' }];
+		expect(
+			activeSpritePath({
+				sprites: ELARA,
+				defaultSprite: ELARA[0].path,
+				path: read,
+				characterId: 'elara',
+				groupMode: 'rotate'
+			})
+		).toBe('images/characters/e-joy.png');
+		expect(
+			activeSpritePath({
+				sprites: LILA,
+				defaultSprite: LILA[0].path,
+				path: read,
+				characterId: 'lila',
+				groupMode: 'rotate'
+			})
+		).toBe('images/characters/l-joy.png');
+		// Single-chat rows carry no speaker and keep the old walk.
+		expect(
+			activeSpritePath({
+				sprites: LILA,
+				defaultSprite: null,
+				path: [{ role: 'assistant', speakerCharacterId: null, spriteLabel: 'joy' }],
+				characterId: 'lila',
+				groupMode: null
+			})
+		).toBe('images/characters/l-joy.png');
 	});
 });
 

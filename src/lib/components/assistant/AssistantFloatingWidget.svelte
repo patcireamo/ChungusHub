@@ -23,6 +23,8 @@
 	 *  closed launcher: a pulsing ring says "leave it alone", and this one means the opposite. */
 	let waiting = $derived(assistantSessionStore.anyPendingAsk);
 	let isMobile = $derived(viewport.isMobile);
+	/** Step aside while a composer popover is open so the launcher cannot cover its controls. */
+	let parked = $derived(uiStore.composerPopoversOpen > 0);
 	/** Settings → General can hide the launcher: the fix for a phone reader who keeps having
 	 *  to drag the corner mascot off the text it's sitting on. It hides the BUTTON and nothing
 	 *  else: the assistant keeps running, keeps its tabs, and two other doors open the panel in
@@ -493,6 +495,7 @@
 	{/if}
 	<div
 		class="assistant-widget surface-float"
+		class:is-parked={parked}
 		class:assistant-widget--mobile={isMobile}
 		class:assistant-widget--snapped={isSnapped && !isMobile}
 		class:assistant-widget--snap-left={isSnapped && !isMobile && snapPlacement === 'left'}
@@ -546,6 +549,7 @@
 		type="button"
 		bind:this={launcherEl}
 		class="assistant-launcher"
+		class:is-parked={parked}
 		class:launcher-left={launcherSide === 'left'}
 		class:is-dragging={launcherDragging}
 		class:is-busy={busy && !waiting}
@@ -584,6 +588,13 @@
 {/if}
 
 <style>
+	/* Composer popovers own the foreground while open; the assistant returns when they close. */
+	.assistant-widget.is-parked,
+	.assistant-launcher.is-parked {
+		visibility: hidden;
+		pointer-events: none;
+	}
+
 	/* ---- Floating panel (frost via .surface-float in markup) ---- */
 	.assistant-widget {
 		position: fixed;

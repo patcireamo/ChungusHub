@@ -39,11 +39,27 @@
 	import { duplicateAsksAboutMemory } from '$lib/types/chat';
 	import type { Chat, ChatMemoryFootprint, Message, MessageAttachment, RegenerateAction } from '$lib/types/chat';
 	import SteeringPopover from '$lib/components/chat/SteeringPopover.svelte';
+	import GroupSpeakerMenu from './GroupSpeakerMenu.svelte';
+	import GroupSpeakerPickerDialog from './GroupSpeakerPickerDialog.svelte';
 	import CommandPalette from './CommandPalette.svelte';
 	import DuplicateChatDialog from '$lib/components/sidebar/DuplicateChatDialog.svelte';
 	import { db } from '$lib/services/database';
 	import { steeringStore } from '$lib/stores/steering.svelte';
 	import { noteLabel, steeringTargetForChat } from '$lib/types/steering';
+	import {
+		groupMemberById,
+		isGroupChat,
+		orderedGroupMembers
+	} from '$lib/utils/group-plan';
+	import {
+		groupMemberProblem,
+		groupMemberProblemText,
+		groupSpeakerAnnouncement,
+		groupSpeakerIdForProgress,
+		groupSpeakerTriggerState,
+		type GroupMemberLookup
+	} from '$lib/utils/group-composer';
+	import { portraitFocusStyle } from '$lib/utils/portrait-focus';
 	import {
 		COMMAND_GROUPS,
 		argSatisfied,
@@ -165,10 +181,26 @@
 	// throw is unreachable and stays loud rather than minting a characterless chat.
 	function handleNewChat() {
 		menuOpen = false;
+		// A group starts its next scene from a fresh scene cast through the same Library
+		// flow, prefilled with the current members; a single chat keeps the direct quick start.
+		if (isGroup) {
+			uiStore.startGroupChat(
+				groupMembers.map((member) => member.characterId),
+				() => lorebookStore.flush()
+			);
+			return;
+		}
 		if (messageStore.warnIfBusy()) return;
 		const entry = activeCharacterEntry;
 		if (!entry) throw new Error('New chat: this story has no library character');
 		void chatStore.createChat({ characterId: entry.id });
+	}
+
+	function handleNewGroupChat() {
+		menuOpen = false;
+		const entry = activeCharacterEntry;
+		if (!entry) return;
+		uiStore.startGroupChat([entry.id], () => lorebookStore.flush());
 	}
 
 	// Raises the find-in-chat bar over the message list (MessageList owns the mount).
@@ -178,24 +210,88 @@
 		chatSearch.show();
 	}
 
+	// ===== Group cast: who speaks next, and the card the meter prices =====
+
+	let activeChat = $derived(chatStore.activeChat);
+	let isGroup = $derived(isGroupChat(activeChat));
+	let groupMembers = $derived(activeChat ? orderedGroupMembers(activeChat) : []);
+	let groupPlan = $derived(messageStore.groupPlan);
+	let groupChoice = $derived(messageStore.groupChoice);
+	let roundProgress = $derived(messageStore.roundProgress);
+	let groupSendOnly = $derived(isGroup && groupPlan.length === 0 && !roundProgress);
+	let roundSpeakerId = $derived(groupSpeakerIdForProgress(groupMembers, roundProgress));
+	let streamSpeakerId = $derived(chatStore.visibleStream?.speakerCharacterId ?? null);
+	let nextSpeakerId = $derived(
+		isGroup ? (roundSpeakerId ?? streamSpeakerId ?? groupPlan[0] ?? null) : null
+	);
+	let nextGroupMember = $derived(
+		activeChat && nextSpeakerId ? groupMemberById(activeChat, nextSpeakerId) : null
+	);
+	let speakerState = $derived(
+		groupSpeakerTriggerState({
+			chat: activeChat,
+			members: groupMembers,
+			plan: groupPlan,
+			choice: groupChoice,
+			roundProgress
+		})
+	);
+	let speakerAnnouncement = $derived(groupSpeakerAnnouncement(speakerState));
+
+	const memberLookup: GroupMemberLookup = {
+		hasCharacter: (characterId) =>
+			characterLibraryStore.entries.some(
+				(entry) => entry.id === characterId && entry.type === 'character'
+			),
+		versionsOf: (characterId) => characterLibraryStore.versionsFor(characterId).map((v) => v.id),
+		hasVersion: (characterId, versionId) => {
+			const version = characterLibraryStore.getVersion(versionId);
+			return !!version && version.entryId === characterId;
+		}
+	};
+	let speakerProblem = $derived.by(() => {
+		if (!nextGroupMember) return null;
+		const problem = groupMemberProblem(nextGroupMember, memberLookup);
+		return problem ? groupMemberProblemText(problem, nextGroupMember) : null;
+	});
+	let groupNotice = $derived.by(() => {
+		if (!isGroup) return null;
+		if (groupMembers.length === 0) return 'This group has no members yet.';
+		return speakerProblem;
+	});
+
+	let activeCharacterId = $derived(
+		isGroup ? (nextGroupMember?.characterId ?? null) : (activeChat?.characterId ?? null)
+	);
+	let activeCharacterVersionId = $derived(
+		isGroup
+			? (nextGroupMember?.characterVersionId ?? null)
+			: (activeChat?.characterVersionId ?? null)
+	);
+
 	// The chat's bound character, its lorebook, and the global persona: the world
-	// context that the preset macros expand against.
+	// context that the preset macros expand against. In a group the active speaker's
+	// card is the one this prompt (and its meter) is built for.
 	let activeCharacterEntry = $derived.by(() => {
-		const cid = chatStore.activeChat?.characterId;
+		const cid = activeCharacterId;
 		if (!cid) return null;
 		return characterLibraryStore.entries.find((e) => e.id === cid && e.type === 'character') ?? null;
 	});
 
 	// The data this chat actually plays against: its pinned version's, not necessarily
 	// the entry's live data. The meter must count exactly what the generation path sends.
-	let activeCharacterData = $derived(
-		activeCharacterEntry
-			? characterLibraryStore.dataForVersion(
-					activeCharacterEntry,
-					chatStore.activeChat?.characterVersionId ?? null
-				)
-			: null
-	);
+	let activeCharacterData = $derived.by(() => {
+		const entry = activeCharacterEntry;
+		if (!entry) return null;
+		if (isGroup) {
+			if (activeCharacterVersionId) {
+				const version = characterLibraryStore.getVersion(activeCharacterVersionId);
+				return version && version.entryId === entry.id ? version.data : null;
+			}
+			return characterLibraryStore.versionsFor(entry.id).length > 0 ? null : entry.data;
+		}
+		return characterLibraryStore.dataForVersion(entry, activeCharacterVersionId);
+	});
 
 	// The live token breakdown is computed from the SAME assembler the real prompt uses
 	// (assemblePrompt), so the meter can never drift from what is actually sent. Inputs are
@@ -204,7 +300,10 @@
 
 	// Steering reads live up here because the meter's assembly below consumes
 	// steeringForPrompt. The popover that edits the notes lives in its own component.
-	let steeringTarget = $derived(steeringTargetForChat(chatStore.activeChat));
+	// The meter follows the actual next speaker; the popover's one common list shows
+	// every scoped note for the chat without any per-member view state.
+	let steeringSpeakerId = $derived(isGroup ? nextSpeakerId : undefined);
+	let steeringTarget = $derived(steeringTargetForChat(activeChat, steeringSpeakerId));
 	let activeSteering = $derived(steeringStore.activeFor(steeringTarget));
 	let steeringActive = $derived(activeSteering.length > 0);
 	let steeringTitle = $derived.by(() => {
@@ -269,6 +368,9 @@
 								}
 							]
 						: [],
+					groupNames: isGroup ? groupMembers.map((member) => member.label) : undefined,
+					speakerName: isGroup ? (nextGroupMember?.label ?? undefined) : undefined,
+					groupTitle: isGroup ? activeChat?.title : undefined,
 					lorebooks: lorebookStore.booksForChat({
 						cards: [
 							...(activeCharacterData?.lorebookIds ?? []),
@@ -312,7 +414,7 @@
 	);
 	let promptRoom = $derived(Math.round(promptTarget.contextBudget * ratio));
 	let contextRingLabel = $derived(
-		`Prompt tokens: ~${totalContextTokens.toLocaleString()} of ${promptRoom.toLocaleString()}` +
+		`Prompt tokens${isGroup && nextGroupMember ? ` for ${nextGroupMember.label}` : ''}: ~${totalContextTokens.toLocaleString()} of ${promptRoom.toLocaleString()}` +
 			(overBudget
 				? ', over the context size'
 				: trimmedMessages > 0
@@ -336,6 +438,7 @@
 		// via its own timer (it captured its chat id at schedule time). Command mode goes with
 		// them: its gates were resolved against the chat that just left the screen.
 		steeringOpen = false;
+		speakerOpen = false;
 		transformKind = null;
 		commandArmed = false;
 		composerQuestion.close();
@@ -492,6 +595,10 @@
 	// the user typed and never got to commit.
 	let steeringOpen = $state(false);
 	let steeringPopover = $state<SteeringPopover | null>(null);
+	let steeringTriggerEl = $state<HTMLButtonElement | null>(null);
+	let speakerOpen = $state(false);
+	let speakerTriggerEl = $state<HTMLButtonElement | null>(null);
+	let setupChip = $state<ChatSetupChip | null>(null);
 
 	function closeSteering() {
 		// Before the unmount, not after: the popover's quick box is component state.
@@ -501,9 +608,88 @@
 	}
 
 	function toggleSteering() {
-		if (steeringOpen) closeSteering();
-		else steeringOpen = true;
+		if (steeringOpen) {
+			closeSteering();
+			return;
+		}
+		speakerOpen = false;
+		menuOpen = false;
+		attachOpen = false;
+		steeringOpen = true;
 	}
+
+	function closeSpeakerMenu(returnFocus = true) {
+		if (!speakerOpen) return;
+		speakerOpen = false;
+		if (returnFocus) void tick().then(() => speakerTriggerEl?.focus());
+	}
+
+	function toggleSpeakerMenu() {
+		if (roundProgress) return;
+		if (speakerOpen) {
+			closeSpeakerMenu(true);
+			return;
+		}
+		menuOpen = false;
+		attachOpen = false;
+		if (steeringOpen) closeSteering();
+		speakerOpen = true;
+	}
+
+	function handleChooseSpeaker(choice: string | null) {
+		messageStore.chooseSpeaker(choice);
+		closeSpeakerMenu(true);
+	}
+
+	function handleReplyNow(characterId: string) {
+		closeSpeakerMenu(false);
+		void messageStore.replyNow(characterId);
+	}
+
+	function openManageGroup() {
+		closeSpeakerMenu(false);
+		menuOpen = false;
+		attachOpen = false;
+		if (steeringOpen) closeSteering();
+		setupChip?.openGroupPanel();
+	}
+
+	$effect(() => {
+		if (!speakerOpen) return;
+		untrack(() => uiStore.holdComposerPopover());
+		return () => untrack(() => uiStore.releaseComposerPopover());
+	});
+
+	$effect(() => {
+		if (!steeringOpen) return;
+		untrack(() => uiStore.holdComposerPopover());
+		return () => untrack(() => uiStore.releaseComposerPopover());
+	});
+
+	$effect(() => {
+		if (!speakerOpen) return;
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key !== 'Escape' || event.defaultPrevented) return;
+			event.preventDefault();
+			event.stopPropagation();
+			closeSpeakerMenu(true);
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	});
+
+	$effect(() => {
+		if (!steeringOpen) return;
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key !== 'Escape' || event.defaultPrevented) return;
+			event.preventDefault();
+			event.stopPropagation();
+			closeSteering();
+			void tick().then(() => steeringTriggerEl?.focus());
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	});
 
 	// ===== Persona quick switch =====
 
@@ -720,6 +906,7 @@
 				menuOpen = false;
 				attachOpen = false;
 				steeringOpen = false;
+				speakerOpen = false;
 			}
 			void tick().then(handleInput);
 		});
@@ -1196,6 +1383,17 @@
 			</div>
 		{/if}
 
+		{#if groupNotice}
+			<div class="composer-group-notice" role="status">
+				<Icon name="warning" class="w-3.5 h-3.5 shrink-0" strokeWidth={1.9} />
+				<span class="composer-group-notice-text">{groupNotice}</span>
+				<button type="button" class="composer-group-manage font-ui" onclick={openManageGroup}>
+					Manage group
+				</button>
+			</div>
+		{/if}
+		<span class="sr-only" aria-live="polite" aria-atomic="true">{speakerAnnouncement}</span>
+
 		<!-- The composer is the drop target for pictures. Files are the assistant's business,
 		     so one dropped here is refused by name rather than quietly ignored. -->
 		<div
@@ -1323,8 +1521,12 @@
 						       disabled:opacity-30 disabled:cursor-not-allowed
 						       transition-all duration-150"
 						style="box-shadow: var(--shadow-sm);"
-							aria-label={commandOpen ? 'Run command' : 'Send message'}
-							title={commandOpen ? 'Run command' : 'Send'}
+							aria-label={commandOpen
+								? 'Run command'
+								: groupSendOnly
+									? 'Send message without a reply'
+									: 'Send message'}
+							title={commandOpen ? 'Run command' : groupSendOnly ? 'Send only' : 'Send'}
 						>
 							<Icon name="arrowRight" class="w-4 h-4" strokeWidth={2.5} />
 						</button>
@@ -1363,7 +1565,13 @@
 					<div class="composer-menu-wrap relative">
 						<button
 							type="button"
-							onclick={() => (menuOpen = !menuOpen)}
+							onclick={() => {
+								menuOpen = !menuOpen;
+								if (menuOpen) {
+									attachOpen = false;
+									speakerOpen = false;
+								}
+							}}
 							class="composer-icon-btn"
 							class:composer-icon-btn--active={menuOpen}
 							aria-label="Insert options"
@@ -1405,15 +1613,31 @@
 								<button
 									type="button"
 									class="composer-menu-item"
-									disabled={!activeCharacterEntry}
-									title={activeCharacterEntry
-										? undefined
-										: "This story's character is gone from the library"}
+									disabled={!isGroup && !activeCharacterEntry}
+									title={isGroup
+										? 'Start a fresh scene with this cast'
+										: activeCharacterEntry
+											? undefined
+											: "This story's character is gone from the library"}
 									onclick={handleNewChat}
 								>
 									<Icon name="plus" class="w-4 h-4" />
 									New chat
 								</button>
+								{#if !isGroup}
+									<button
+										type="button"
+										class="composer-menu-item"
+										disabled={!activeCharacterEntry}
+										title={activeCharacterEntry
+											? 'Start a group chat with this character preselected'
+											: "This story's character is gone from the library"}
+										onclick={handleNewGroupChat}
+									>
+										<Icon name="users" class="w-4 h-4" />
+										New group chat…
+									</button>
+								{/if}
 								<button
 									type="button"
 									class="composer-menu-item"
@@ -1501,7 +1725,13 @@
 					<div class="composer-menu-wrap relative">
 						<button
 							type="button"
-							onclick={() => (attachOpen = !attachOpen)}
+							onclick={() => {
+								attachOpen = !attachOpen;
+								if (attachOpen) {
+									menuOpen = false;
+									speakerOpen = false;
+								}
+							}}
 							class="composer-icon-btn"
 							class:composer-icon-btn--active={attachOpen}
 							disabled={isStreaming}
@@ -1555,6 +1785,7 @@
 							     state, and lining up guidance mid-stream is the whole point. -->
 							<button
 								type="button"
+								bind:this={steeringTriggerEl}
 								onclick={toggleSteering}
 								class="composer-icon-btn steering-trigger"
 								class:steering-trigger--active={steeringActive}
@@ -1584,12 +1815,93 @@
 							{/if}
 						</div>
 					{/if}
+
+					{#if isGroup && speakerState}
+						<div class="composer-menu-wrap relative">
+							<button
+								type="button"
+								bind:this={speakerTriggerEl}
+								class="composer-speaker"
+								class:is-open={speakerOpen}
+								class:is-progress={speakerState.kind === 'progress'}
+								class:has-detail={!!speakerState.detail}
+								data-state={speakerState.kind}
+								aria-haspopup="menu"
+								aria-expanded={speakerOpen}
+								aria-label={speakerState.ariaLabel}
+								title={speakerState.ariaLabel}
+								disabled={speakerState.kind === 'progress'}
+								onclick={toggleSpeakerMenu}
+							>
+								<span class="speaker-trigger-face">
+									{#if nextGroupMember}
+										{@const memberCard = characterLibraryStore.entries.find(
+											(entry) =>
+												entry.id === nextGroupMember.characterId && entry.type === 'character'
+										)}
+										{#if memberCard?.identity.imageUrl}
+											<img
+												src={imageService.thumbnailUrl(memberCard.identity.imageUrl)}
+												alt=""
+												style={portraitFocusStyle(memberCard.identity.portraitFocus)}
+											/>
+										{:else}
+											<Icon name="user" class="w-3 h-3" />
+										{/if}
+									{:else}
+										<Icon name="user" class="w-3 h-3" />
+									{/if}
+								</span>
+								<span class="speaker-trigger-text">
+									{#if speakerState.kind === 'progress'}
+										<span class="speaker-trigger-name">{speakerState.name}</span>
+										{#if speakerState.detail}
+											<span class="speaker-trigger-sep" aria-hidden="true">·</span>
+											<span class="speaker-trigger-detail">{speakerState.detail}</span>
+											<span class="speaker-trigger-compact">{speakerState.compactDetail}</span>
+										{/if}
+									{:else if speakerState.kind === 'next'}
+										<span class="speaker-trigger-next">Next:</span>
+										<span class="speaker-trigger-name">{speakerState.name}</span>
+										{#if speakerState.detail}
+											<span class="speaker-trigger-sep" aria-hidden="true">·</span>
+											<span class="speaker-trigger-detail">{speakerState.detail}</span>
+											<span class="speaker-trigger-compact">{speakerState.compactDetail}</span>
+										{/if}
+									{:else}
+										<span class="speaker-trigger-sendonly">Send only</span>
+									{/if}
+								</span>
+								<Icon name="chevronDown" class="speaker-trigger-chevron w-3 h-3" />
+							</button>
+						</div>
+					{/if}
 				</div>
+
+				{#if speakerOpen && speakerState && speakerState.kind !== 'progress'}
+					<button
+						type="button"
+						class="fixed inset-0 z-10"
+						onclick={() => closeSpeakerMenu(false)}
+						aria-label="Close speaker list"
+					></button>
+					<div class="composer-speaker-anchor">
+						<GroupSpeakerMenu
+							members={groupMembers}
+							choice={groupChoice}
+							hasTurns={activePath.length > 0}
+							busy={messageStore.busy}
+							onChoose={handleChooseSpeaker}
+							onReplyNow={handleReplyNow}
+							onManage={openManageGroup}
+						/>
+					</div>
+				{/if}
 
 				<!-- Positioning context for the setup panel (ChatSetupChip): anchored to the chip
 				     itself, a right-aligned panel runs off a narrow screen by the ring's width. -->
 				<div class="composer-right-group relative">
-					<ChatSetupChip />
+					<ChatSetupChip bind:this={setupChip} />
 
 					{#if totalContextTokens > 0}
 						<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1641,7 +1953,9 @@
 									onpointerleave={tokenHoverOut}
 								>
 									<div class="token-popup-head">
-										<span class="token-popup-title">Prompt tokens</span>
+										<span class="token-popup-title">
+											Prompt tokens{#if isGroup && nextGroupMember} for {nextGroupMember.label}{/if}
+										</span>
 										<span class="token-popup-tag">estimate</span>
 									</div>
 
@@ -1739,6 +2053,8 @@
 	/>
 {/if}
 
+<GroupSpeakerPickerDialog onManage={openManageGroup} />
+
 {#if duplicateTarget}
 	<DuplicateChatDialog
 		open={true}
@@ -1780,6 +2096,45 @@
 		font-family: var(--font-ui);
 		font-size: 0.75rem;
 		color: var(--color-text-muted);
+	}
+
+	.composer-group-notice {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+		padding: 0 0.3rem 0.4rem;
+		font-family: var(--font-ui);
+		font-size: 0.74rem;
+		line-height: 1.35;
+		color: var(--color-warning);
+	}
+
+	.composer-group-notice-text {
+		flex: 1 1 8rem;
+		min-width: 0;
+	}
+
+	.composer-group-manage {
+		flex-shrink: 0;
+		padding: 0.12rem 0.45rem;
+		border: 1px solid color-mix(in srgb, var(--color-accent) 40%, transparent);
+		border-radius: var(--radius-full);
+		background: color-mix(in srgb, var(--color-accent) 9%, transparent);
+		color: var(--color-accent);
+		font-size: 0.68rem;
+		font-weight: 640;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.composer-group-manage:hover {
+		background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+	}
+
+	.composer-group-manage:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 1px;
 	}
 
 	.composer-shell {
@@ -1902,19 +2257,195 @@
 	   right. Nowrap on purpose: the setup chip's label is the one thing on this row that
 	   yields, so every button keeps its size and its line at any width. */
 	.composer-meta {
+		position: relative;
 		padding-top: 0.45rem;
 		border-top: 1px solid var(--color-border-raised);
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 0.5rem;
+		gap: 0.4rem;
+		min-width: 0;
 	}
 
 	.composer-feature-group {
 		display: flex;
 		align-items: center;
 		gap: 0.25rem;
+		/* Must keep its buttons' full hit width; the setup chip is what yields. */
 		flex-shrink: 0;
+		min-width: 0;
+	}
+
+	.composer-speaker {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
+		height: 1.9rem;
+		min-width: 2.1rem;
+		max-width: 9rem;
+		flex: 0 1 auto;
+		padding: 0 0.32rem;
+		border: 1px solid var(--color-border-raised);
+		border-radius: var(--radius-md);
+		background: color-mix(in srgb, var(--color-bg-tertiary) 70%, transparent);
+		color: var(--color-text-secondary);
+		font-family: var(--font-ui);
+		font-size: 0.67rem;
+		font-weight: 600;
+		cursor: pointer;
+		transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+	}
+
+	.composer-speaker:hover:not(:disabled),
+	.composer-speaker.is-open {
+		color: var(--color-text-primary);
+		border-color: color-mix(in srgb, var(--color-accent) 34%, transparent);
+		background: color-mix(in srgb, var(--color-bg-tertiary) 88%, transparent);
+	}
+
+	.composer-speaker:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 1px;
+	}
+
+	.composer-speaker:disabled {
+		cursor: default;
+	}
+
+	.composer-speaker.is-progress {
+		opacity: 1;
+		color: var(--color-accent);
+		border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
+		background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+	}
+
+	.speaker-trigger-face {
+		display: grid;
+		place-items: center;
+		width: 1.25rem;
+		height: 1.25rem;
+		flex-shrink: 0;
+		border-radius: 999px;
+		overflow: hidden;
+		background: var(--color-bg-tertiary);
+		color: var(--color-text-muted);
+	}
+
+	.speaker-trigger-face img {
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+	}
+
+	.speaker-trigger-text {
+		display: inline-flex;
+		align-items: baseline;
+		gap: 0.22rem;
+		min-width: 0;
+		overflow: hidden;
+		white-space: nowrap;
+	}
+
+	.speaker-trigger-next,
+	.speaker-trigger-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		min-width: 0;
+	}
+
+	.speaker-trigger-next {
+		flex-shrink: 0;
+	}
+
+	.speaker-trigger-detail {
+		flex-shrink: 0;
+		color: var(--color-accent);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.speaker-trigger-compact {
+		display: none;
+		flex-shrink: 0;
+		color: var(--color-accent);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.speaker-trigger-sep {
+		flex-shrink: 0;
+		color: var(--color-text-muted);
+	}
+
+	.speaker-trigger-sendonly {
+		color: var(--color-text-secondary);
+	}
+
+	.composer-speaker :global(.speaker-trigger-chevron) {
+		flex-shrink: 0;
+		color: var(--color-text-muted);
+	}
+
+	.composer-speaker-anchor {
+		position: absolute;
+		left: 0;
+		bottom: 100%;
+		width: min(21rem, 100%);
+		margin-bottom: 0.45rem;
+		z-index: 20;
+	}
+
+	@media (pointer: coarse) {
+		.composer-speaker {
+			height: 2.4rem;
+		}
+
+		.speaker-trigger-face {
+			width: 1.6rem;
+			height: 1.6rem;
+		}
+	}
+
+	@media (max-width: 480px) {
+		.composer-speaker {
+			padding: 0 0.28rem;
+		}
+
+		.composer-speaker[data-state='next'] .speaker-trigger-next,
+		.composer-speaker[data-state='next'] .speaker-trigger-name,
+		.composer-speaker[data-state='next'] .speaker-trigger-sep,
+		.composer-speaker[data-state='next'] .speaker-trigger-detail,
+		.composer-speaker[data-state='progress'] .speaker-trigger-name,
+		.composer-speaker[data-state='progress'] .speaker-trigger-sep,
+		.composer-speaker[data-state='progress'] .speaker-trigger-detail {
+			display: none;
+		}
+
+		.composer-speaker[data-state='next'] .speaker-trigger-compact,
+		.composer-speaker[data-state='progress'] .speaker-trigger-compact {
+			display: inline;
+		}
+
+		.composer-speaker[data-state='next']:not(.has-detail) .speaker-trigger-text,
+		.composer-speaker[data-state='progress']:not(.has-detail) .speaker-trigger-text {
+			display: none;
+		}
+
+		.composer-speaker {
+			max-width: 5.5rem;
+		}
+
+		.composer-meta {
+			gap: 0.3rem;
+		}
+
+		.composer-feature-group {
+			gap: 0.2rem;
+		}
+	}
+
+	.composer-meta > .composer-right-group {
+		flex-shrink: 1;
+		min-width: 0;
 	}
 
 	/* The dropdown anchor must be a flex box: a block wrapper around an inline-flex

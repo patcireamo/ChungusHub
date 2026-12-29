@@ -60,14 +60,30 @@ export interface SteeringTarget {
 /** The target a chat row represents. One helper so the generation path, the chat meter,
  *  the composer readout and the manager can't spell the same three fields differently:
  *  a mismatch there is a note that injects on one surface and not the other. Null chat
- *  (the welcome landing, a chatless meter) resolves to the global-only target. */
+ *  (the welcome landing, a chatless meter) resolves to the global-only target.
+ *  For a group chat pass the active speaker's character id: its membership supplies the
+ *  character and version binding instead of the single-chat columns, which stay null. */
 export function steeringTargetForChat(
-	chat: { id: string; characterId: string | null; characterVersionId: string | null } | null | undefined
+	chat:
+		| {
+				id: string;
+				characterId: string | null;
+				characterVersionId: string | null;
+				groupMembers?: { characterId: string; characterVersionId: string | null }[];
+		  }
+		| null
+		| undefined,
+	speakerCharacterId?: string | null
 ): SteeringTarget {
+	const member = speakerCharacterId
+		? chat?.groupMembers?.find((m) => m.characterId === speakerCharacterId)
+		: undefined;
 	return {
 		chatId: chat?.id ?? null,
-		characterId: chat?.characterId ?? null,
-		characterVersionId: chat?.characterVersionId ?? null
+		characterId: speakerCharacterId ?? chat?.characterId ?? null,
+		characterVersionId: speakerCharacterId
+			? member?.characterVersionId ?? null
+			: chat?.characterVersionId ?? null
 	};
 }
 
@@ -76,6 +92,51 @@ export interface ResolvedSteeringNote {
 	text: string;
 	depth: number;
 	role: SteeringRole;
+}
+
+/** What the steering popover's common list needs from a chat: single-chat bindings or
+ *  the group's ordered cast and each member's pinned version. */
+export interface SteeringScopingChat {
+	id: string;
+	characterId: string | null;
+	characterVersionId: string | null;
+	groupMode?: 'rotate' | 'manual' | null;
+	groupMembers?: { characterId: string; characterVersionId: string | null }[];
+}
+
+/** Every note the common steering list shows for a chat, deduped by row and in the same
+ *  broad -> narrow order the prompt uses. Single chats keep their one-target scope; a
+ *  group chat shows global and current-chat notes plus every member's character notes
+ *  (muted included) and version notes pinned to a member's bound version, disabled notes
+ *  included. Prompt resolution still resolves per active speaker through its own target. */
+export function scopedSteeringNotesForChat(
+	notes: SteeringNote[],
+	chat: SteeringScopingChat | null | undefined
+): SteeringNote[] {
+	if (!chat) return scopedSteeringNotes(notes, steeringTargetForChat(null));
+	if (!chat.groupMode) return scopedSteeringNotes(notes, steeringTargetForChat(chat));
+	const memberIds = new Set<string>();
+	const versionIds = new Set<string>();
+	for (const member of chat.groupMembers ?? []) {
+		memberIds.add(member.characterId);
+		if (member.characterVersionId) versionIds.add(member.characterVersionId);
+	}
+	const seen = new Set<string>();
+	return sortSteeringNotes(
+		notes.filter((note) => {
+			const matches =
+				note.scope === 'global'
+					? true
+					: note.scope === 'chat'
+						? note.scopeId === chat.id
+						: note.scope === 'character'
+							? note.scopeId !== null && memberIds.has(note.scopeId)
+							: note.scopeId !== null && versionIds.has(note.scopeId);
+			if (!matches || seen.has(note.id)) return false;
+			seen.add(note.id);
+			return true;
+		})
+	);
 }
 
 export const STEERING_SCOPES: readonly SteeringScope[] = ['global', 'character', 'version', 'chat'];
